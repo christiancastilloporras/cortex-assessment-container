@@ -117,11 +117,11 @@ Use a dedicated least-privilege API key and rotate it when appropriate.
 
 ## Publish the Docker image
 
-The GitHub Actions workflow builds the `Dockerfile` and publishes the image to
-Docker Hub on every push to `main`. It publishes both a full commit SHA tag
-(for example, `your-dockerhub-user/cortex-assessment-container:<commit-sha>`)
-and the moving `latest` tag. You can also start a build manually from the
-repository's **Actions** tab.
+The GitHub Actions workflow runs only when manually started from the
+repository's **Actions** tab. It builds the `Dockerfile` and publishes both a
+full commit SHA tag (for example,
+`your-dockerhub-user/cortex-assessment-container:<commit-sha>`) and the moving
+`latest` tag.
 
 To enable publishing, create a GitHub Environment named `dockerhub` under
 **Settings → Environments**. Add the following environment secrets there:
