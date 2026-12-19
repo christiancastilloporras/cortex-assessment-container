@@ -123,16 +123,18 @@ Docker Hub on every push to `main`. It publishes both a full commit SHA tag
 and the moving `latest` tag. You can also start a build manually from the
 repository's **Actions** tab.
 
-To enable publishing, create a Docker Hub access token and add these repository
-secrets under **Settings → Secrets and variables → Actions**:
+To enable publishing, create a GitHub Environment named `dockerhub` under
+**Settings → Environments**. Add the following environment secrets there:
 
 - `DOCKERHUB_USERNAME`: your Docker Hub username
 - `DOCKERHUB_TOKEN`: the Docker Hub access token (not your account password)
 
-The workflow reads credentials only from these GitHub Actions secrets; do not
-put them in the workflow file or repository. Create the
-`cortex-assessment-container` repository in your Docker Hub account before the
-first run.
+The publishing job is scoped to the `dockerhub` environment and reads
+credentials only from its environment secrets. This keeps them limited to the
+publishing job; you can also configure environment protection rules, such as
+required reviewers, under **Settings → Environments**. Do not put credentials
+in the workflow file or repository. Create the `cortex-assessment-container`
+repository in your Docker Hub account before the first run.
 
 ## Troubleshooting
 
