@@ -1,0 +1,50 @@
+# Environment files and local credentials
+.env
+.env.*
+!.env.example
+
+# Private keys, certificates, and credential stores
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+.ssh/
+.aws/
+.azure/
+.config/gcloud/
+credentials.json
+service-account*.json
+secrets/
+
+# Local application data and generated reports
+data/
+out/
+app/out/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python environments, bytecode, and test/tool caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+
+# Logs, backups, and editor/OS files
+*.log
+*.bak
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

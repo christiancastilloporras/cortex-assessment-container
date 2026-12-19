@@ -1,0 +1,142 @@
+# Cortex XDR Assessment
+
+Run the Cortex XDR assessment web app in an Alpine-based Docker container.
+Python runs inside the container; you do not need to install Python or Python
+packages on your computer.
+
+## Requirements
+
+- Docker Desktop, or Docker Engine with Docker Compose
+- Network access from the Docker host/container to your Cortex XDR tenant API
+- A web browser
+
+## Dependencies and image build
+
+The Python app uses only the Python standard library and its local modules; no
+`requirements.txt`, pip packages, Node.js, or compiler toolchain is needed.
+The Dockerfile installs Alpine's `ca-certificates` package so Python can verify
+the Cortex XDR HTTPS API. The first image build needs network access to pull
+`python:3.12-alpine` and download that Alpine package.
+
+## 1. Start the container
+
+Open a terminal in the root of this folder (the directory containing
+`compose.yaml`) and run:
+
+```sh
+docker compose up --build
+```
+
+The first run builds the image and may take a few minutes. Keep this terminal
+open to see application logs. Open <http://localhost:8765> in your browser; the
+container does not open a browser automatically.
+
+To run it in the background instead:
+
+```sh
+docker compose up --build -d
+docker compose logs -f
+```
+
+Stop the container with Ctrl+C in the foreground, or run:
+
+```sh
+docker compose down
+```
+
+## 2. Prepare Cortex XDR API credentials
+
+Create or obtain an API key in the Cortex XDR console under **Settings →
+Configurations → Integrations → API Keys**. Use an **Advanced** key and a role
+with only the read permissions required for the assessment. If the tenant
+restricts source IP addresses, allow the Docker host's outbound public IP.
+
+Have these values ready:
+
+- **Tenant URL / FQDN**: the complete tenant API URL, including `https://`
+- **API Key ID**: the key's ID, not the key itself
+- **API Key**: paste the complete Advanced key
+- **Customer name**: the name to show in the reports
+
+Keep the key private. After a successful connection test, the app saves the
+credentials in the Docker `assessment-data` volume so they can be reused. They
+are not stored in this source folder.
+
+## 3. Generate an assessment
+
+1. Enter the tenant URL, API Key ID, API key, and customer name on the web page.
+2. Select **Generar assessment**.
+3. The app tests the API connection, then displays live progress while it
+   collects data and generates the reports. Leave the browser tab open until
+   generation finishes.
+4. The app archives the assessment and opens the report repository, with the
+   corporate report displayed in the page.
+
+If the connection test fails, check that the URL includes `https://`, the Key
+ID and full key are correct, the key has the necessary read permissions, and
+the Docker host can reach the tenant API.
+
+## 4. View the reports
+
+The standard single-tenant workflow generates:
+
+- **Reporte corporativo**: an executive report with maturity score, coverage,
+  incidents, alerts, findings, and recommendations.
+- **Healthcheck 81 controles**: the interactive checklist, prefilled for
+  checks that can be assessed from API data; other controls may need manual
+  review.
+
+Each completed assessment is saved as its own entry in the in-app report
+repository, labeled with the customer and generation time. Select either report
+from any saved assessment to load it in the viewer without leaving the app.
+Open <http://localhost:8765/reports> any time to browse the repository.
+
+Archived reports are stored in the Docker `assessment-reports` volume and
+persist across container restarts. Fleet comparison is not part of this
+single-tenant container workflow.
+
+## Network and credential security
+
+Compose publishes port 8765 on **all host network interfaces**. Other devices
+that can reach this computer may be able to open the app at
+`http://<host-ip>:8765`. The web app has no user authentication, so run it only
+on a trusted network and restrict access with your firewall. Do not expose it
+directly to the public internet.
+
+The API key is saved in the persistent Docker `assessment-data` volume after a
+successful connection test. Archived reports may contain sensitive tenant
+information and remain in the `assessment-reports` volume. Running
+`docker compose down` keeps both volumes. To remove saved credentials and all
+archived reports as well as the containers, run:
+
+```sh
+docker compose down --volumes
+```
+
+Use a dedicated least-privilege API key and rotate it when appropriate.
+
+## Troubleshooting
+
+- **The page does not load:** check `docker compose ps`, confirm Docker is
+  running, and allow inbound port 8765 through the host firewall for the
+  intended network.
+- **Port 8765 is already in use:** stop the other service, or change the host
+  side of the `ports` entry in `compose.yaml` (for example, `"8766:8765"`) and
+  open <http://localhost:8766>.
+- **The tenant connection fails:** verify the tenant URL, Key ID, complete API
+  key, API role permissions, outbound network access, and any tenant IP
+  allowlist.
+- **A report is unavailable:** wait for generation to finish and check the
+  progress output in the browser or `docker compose logs`.
+
+## Repository contents
+
+This folder is the complete, minimal container project. It includes the
+container configuration, instructions, Python modules required by the app, and
+the healthcheck HTML template. It intentionally excludes local credentials,
+generated reports, PDFs, and unrelated development utilities.
+
+The `.gitignore` helps prevent accidental commits of local secrets and data,
+but it cannot remove files already tracked by Git. Review `git status` before
+pushing; if a credential was committed, rotate it and remove it from repository
+history.

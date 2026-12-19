@@ -1,0 +1,24 @@
+FROM python:3.12-alpine
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    CORTEX_ENV_FILE=/data/.env \
+    HEALTHCHECK_TEMPLATE=/app/healthcheck_template.html \
+    HOST=0.0.0.0 \
+    OPEN_BROWSER=0
+
+WORKDIR /app
+
+RUN apk add --no-cache ca-certificates \
+    && addgroup -S app \
+    && adduser -S -G app app \
+    && mkdir -p /data /app/out \
+    && chown -R app:app /data /app
+
+COPY --chown=app:app app/ /app/
+
+USER app
+
+EXPOSE 8765
+
+CMD ["python", "app.py"]
