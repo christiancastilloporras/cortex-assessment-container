@@ -7,10 +7,13 @@ Uso:  python3 cortex_assessment.py            (usa .env)
 Salida: out/assessment.html  +  out/data.json
 Solo librería estándar de Python (sin pip).
 """
-import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html
+import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html, http.client, math
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
+API_MAX_ATTEMPTS = 3
+API_RETRY_MAX_DELAY = 15
 
 def load_env(path):
     env = {}
@@ -30,11 +33,83 @@ def _headers():
     return {"x-xdr-timestamp": ts, "x-xdr-nonce": n, "x-xdr-auth-id": KID,
             "Authorization": d, "Content-Type": "application/json"}
 
+def _retry_after_seconds(error):
+    value = error.headers.get("Retry-After") if error.headers else None
+    if not value:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            delay = retry_at.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if not math.isfinite(delay):
+        return None
+    return min(max(delay, 0), API_RETRY_MAX_DELAY)
+
+def _retry_delay(attempt, error):
+    if isinstance(error, urllib.error.HTTPError):
+        retry_after = _retry_after_seconds(error)
+        if retry_after is not None:
+            return retry_after
+    return min(2 ** attempt, API_RETRY_MAX_DELAY)
+
+def _api_error_detail(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code} {error.reason}"
+    if isinstance(error, urllib.error.URLError):
+        return str(error.reason)
+    return str(error) or type(error).__name__
+
 def api(path, body):
-    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
-                                 headers=_headers(), method="POST")
-    with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
-        return json.loads(r.read().decode())["reply"]
+    for attempt in range(API_MAX_ATTEMPTS):
+        last_error = None
+        req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
+                                     headers=_headers(), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
+                return json.loads(r.read().decode())["reply"]
+        except urllib.error.HTTPError as error:
+            last_error = error
+            retryable = error.code == 408 or error.code == 429 or 500 <= error.code < 600
+            error.close()
+            if not retryable:
+                raise RuntimeError(
+                    f"Cortex API request to {path} failed after {attempt + 1} attempt(s): "
+                    f"{_api_error_detail(error)}"
+                ) from error
+        except urllib.error.URLError as error:
+            last_error = error
+            if isinstance(error.reason, ssl.SSLError):
+                raise RuntimeError(
+                    f"Cortex API request to {path} failed after {attempt + 1} attempt(s): "
+                    f"{_api_error_detail(error)}"
+                ) from error
+        except ssl.SSLError as error:
+            last_error = error
+            raise RuntimeError(
+                f"Cortex API request to {path} failed after {attempt + 1} attempt(s): "
+                f"{_api_error_detail(error)}"
+            ) from error
+        except (TimeoutError, ConnectionError, OSError, http.client.IncompleteRead) as error:
+            last_error = error
+
+        if attempt + 1 == API_MAX_ATTEMPTS:
+            raise RuntimeError(
+                f"Cortex API request to {path} failed after {API_MAX_ATTEMPTS} attempt(s): "
+                f"{_api_error_detail(last_error)}"
+            ) from last_error
+        delay = _retry_delay(attempt, last_error)
+        print(
+            f"Retrying Cortex API request to {path} after {_api_error_detail(last_error)} "
+            f"(attempt {attempt + 2}/{API_MAX_ATTEMPTS}, wait {delay:g}s).",
+            flush=True,
+        )
+        time.sleep(delay)
 
 def paged(path, key, cap=4000, size=100):
     out, frm = [], 0
