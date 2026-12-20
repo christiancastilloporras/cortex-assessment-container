@@ -62,12 +62,14 @@ def _api_error_detail(error):
     if isinstance(error, urllib.error.HTTPError):
         return f"HTTP {error.code} {error.reason}"
     if isinstance(error, urllib.error.URLError):
-        return str(error.reason)
-    return str(error) or type(error).__name__
+        reason = error.reason
+        return f"{type(error).__name__} (reason: {type(reason).__name__}: {reason!r})"
+    return f"{type(error).__name__}: {error!r}"
 
 def api(path, body):
     for attempt in range(API_MAX_ATTEMPTS):
         last_error = None
+        print(f"Cortex API POST {path} (attempt {attempt + 1}/{API_MAX_ATTEMPTS})", flush=True)
         req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
                                      headers=_headers(), method="POST")
         try:
@@ -95,7 +97,7 @@ def api(path, body):
                 f"Cortex API request to {path} failed after {attempt + 1} attempt(s): "
                 f"{_api_error_detail(error)}"
             ) from error
-        except (TimeoutError, ConnectionError, OSError, http.client.IncompleteRead) as error:
+        except (TimeoutError, ConnectionError, OSError, http.client.HTTPException) as error:
             last_error = error
 
         if attempt + 1 == API_MAX_ATTEMPTS:
@@ -114,7 +116,13 @@ def api(path, body):
 def paged(path, key, cap=4000, size=100):
     out, frm = [], 0
     while frm < cap:
-        rep = api(path, {"request_data": {"search_from": frm, "search_to": frm + size}})
+        try:
+            rep = api(path, {"request_data": {"search_from": frm, "search_to": frm + size}})
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"Failed fetching {key} page at search_from={frm}, "
+                f"search_to={frm + size}: {error}"
+            ) from error
         chunk = rep.get(key, []) if isinstance(rep, dict) else rep
         out.extend(chunk)
         total = rep.get("total_count", len(out)) if isinstance(rep, dict) else len(out)

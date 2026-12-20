@@ -147,6 +147,11 @@ repository in your Docker Hub account before the first run.
 - **The tenant connection fails:** verify the tenant URL, Key ID, complete API
   key, API role permissions, outbound network access, and any tenant IP
   allowlist.
+- **Assessment fails while collecting incidents or other API data:** the
+  progress console shows the API path, pagination range, attempt number, and
+  underlying network error. Transient errors are retried up to three times;
+  persistent failures include the final cause to help diagnose tenant or
+  network connectivity.
 - **A report is unavailable:** wait for generation to finish and check the
   progress output in the browser or `docker compose logs`.
 
