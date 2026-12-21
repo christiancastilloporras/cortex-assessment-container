@@ -8,7 +8,15 @@ de remediación priorizado.  Salida: out/corporate_report.html
 import os, json, html
 from collections import Counter
 from datetime import datetime, timezone
-from cortex_assessment import collect, pct, days_since, latest_versions, vtuple, OS_MAP
+from cortex_assessment import (
+    clear_alert_checkpoint,
+    collect,
+    pct,
+    days_since,
+    latest_versions,
+    vtuple,
+    OS_MAP,
+)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -611,6 +619,7 @@ def main():
     os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
     with open(os.path.join(ROOT, "out", "corporate_report.html"), "w", encoding="utf-8") as f:
         f.write(render(a, meta))
+    clear_alert_checkpoint()
     print(f"✅ Reporte corporativo: madurez {a['overall']}% ({a['level']})")
     print("Archivo: out/corporate_report.html")
 

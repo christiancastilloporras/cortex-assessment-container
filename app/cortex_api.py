@@ -130,7 +130,8 @@ def post_json(
         )
         started = time.monotonic()
         _log(
-            f"Cortex API: POST {path} (attempt {attempt + 1}/{MAX_ATTEMPTS}).",
+            f"Cortex API: POST {path} (attempt {attempt + 1}/{MAX_ATTEMPTS}, "
+            f"timeout={timeout}s).",
             logger,
         )
         try:

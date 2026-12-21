@@ -78,14 +78,20 @@ the Docker host can reach the tenant API.
 
 The API client requests gzip responses and decompresses them when returned;
 transient transport/rate-limit failures use bounded retries. Cortex XDR limits
-tenants to 10 API requests per second across integrations. Alert results are
-limited to 100 per request, so collecting the configured 10,000-alert sample
-can require up to 100 sequential requests; this page-size limit cannot be
-bypassed safely with concurrency.
+tenants to 10 API requests per second across integrations. Incident collection
+requests larger pages when supported and adjusts to the actual returned count.
+Alert results are limited to 100 per request, so collecting the configured
+10,000-alert sample can require up to 100 sequential requests; this page-size
+limit cannot be bypassed safely with concurrency. Alert calls use a longer
+read timeout and successful pages are checkpointed in the local report volume
+for up to 24 hours, allowing a failed assessment to resume at its last saved
+offset. The checkpoint is removed after a successful report.
 
 Assessment progress is written both to the browser console and to the
 container's stdout. API logs include the endpoint, attempt, HTTP status,
 duration, and response size; they do not include credentials or response data.
+Paginated calls show their offsets, batch number, returned record count, and
+cumulative progress.
 If the browser stream disconnects, the assessment continues and its diagnostics
 remain available in `docker compose logs -f`.
 

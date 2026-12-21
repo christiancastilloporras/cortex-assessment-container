@@ -147,8 +147,201 @@ class CortexApiRetryTests(unittest.TestCase):
             "/public_api/v1/incidents/get_incidents/",
             "incidents",
             cap=10000,
-            size=100,
+            size=1000,
         )
+
+    def test_incident_collection_uses_larger_windows_when_supported(self):
+        first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
+        pages = [
+            {"incidents": first_page, "total_count": 2500},
+            {
+                "incidents": [{"incident_id": f"incident-{index}"} for index in range(100, 1100)],
+                "total_count": 2500,
+            },
+            {
+                "incidents": [{"incident_id": f"incident-{index}"} for index in range(1100, 2100)],
+                "total_count": 2500,
+            },
+            {
+                "incidents": [{"incident_id": f"incident-{index}"} for index in range(2100, 2500)],
+                "total_count": 2500,
+            },
+        ]
+        with patch.object(
+            cortex_assessment,
+            "api",
+            side_effect=pages,
+        ) as api, patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            incidents = cortex_assessment.collect_incidents(cap=3000, size=1000)
+
+        self.assertEqual(len(incidents), 2500)
+        self.assertEqual(api.call_count, 4)
+        self.assertEqual(
+            api.call_args_list[1].args[1],
+            {"request_data": {"search_from": 100, "search_to": 1100}},
+        )
+        self.assertEqual(
+            api.call_args_list[2].args[1],
+            {"request_data": {"search_from": 1100, "search_to": 2100}},
+        )
+
+    def test_incident_pagination_retries_smaller_window_when_large_range_is_rejected(self):
+        first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
+        second_page = [{"incident_id": f"incident-{index}"} for index in range(100, 600)]
+        with patch.object(
+            cortex_assessment,
+            "api",
+            side_effect=[
+                {"incidents": first_page, "total_count": 600},
+                RuntimeError("Cortex API request failed with HTTP 400"),
+                {"incidents": second_page, "total_count": 600},
+            ],
+        ) as api, patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            incidents = cortex_assessment.collect_incidents(cap=1000, size=1000)
+
+        self.assertEqual(len(incidents), 600)
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(
+            api.call_args_list[1].args[1],
+            {"request_data": {"search_from": 100, "search_to": 1000}},
+        )
+        self.assertEqual(
+            api.call_args_list[2].args[1],
+            {"request_data": {"search_from": 100, "search_to": 600}},
+        )
+
+    def test_incident_pagination_adapts_to_actual_response_size_without_skipping(self):
+        first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
+        second_page = [{"incident_id": f"incident-{index}"} for index in range(100, 200)]
+        third_page = [{"incident_id": f"incident-{index}"} for index in range(200, 250)]
+        with patch.object(
+            cortex_assessment,
+            "api",
+            side_effect=[
+                {"incidents": first_page, "total_count": 250},
+                {"incidents": second_page, "total_count": 250},
+                {"incidents": third_page, "total_count": 250},
+            ],
+        ) as api, patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            incidents = cortex_assessment.collect_incidents(cap=3000, size=1000)
+
+        self.assertEqual(
+            [incident["incident_id"] for incident in incidents],
+            [f"incident-{index}" for index in range(250)],
+        )
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(
+            api.call_args_list[1].args[1],
+            {"request_data": {"search_from": 100, "search_to": 1100}},
+        )
+        self.assertEqual(
+            api.call_args_list[2].args[1],
+            {"request_data": {"search_from": 200, "search_to": 300}},
+        )
+
+    def test_alert_collection_resumes_from_saved_page_after_failure(self):
+        original_checkpoint = cortex_assessment.ALERTS_CHECKPOINT
+        with tempfile.TemporaryDirectory() as temp_dir:
+            checkpoint = pathlib.Path(temp_dir) / "alerts.json.gz"
+            cortex_assessment.ALERTS_CHECKPOINT = str(checkpoint)
+            first_page = [{"alert_id": f"alert-{index}"} for index in range(100)]
+            second_page = [{"alert_id": f"alert-{index}"} for index in range(100, 200)]
+            final_page = [{"alert_id": f"alert-{index}"} for index in range(200, 250)]
+            try:
+                with patch.object(
+                    cortex_assessment,
+                    "api",
+                    side_effect=[
+                        {"alerts": first_page, "total_count": 250},
+                        RuntimeError("temporary timeout"),
+                    ],
+                ) as api, patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(
+                    io.StringIO()
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "search_from=100"):
+                        cortex_assessment.collect_alerts(cap=300)
+
+                self.assertTrue(checkpoint.is_file())
+                self.assertEqual(api.call_args_list[0].kwargs, {"timeout": 120})
+                self.assertEqual(api.call_args_list[1].args[1], {
+                    "request_data": {"search_from": 100, "search_to": 200}
+                })
+
+                with patch.object(
+                    cortex_assessment,
+                    "api",
+                    side_effect=[
+                        {"alerts": second_page, "total_count": 250},
+                        {"alerts": final_page, "total_count": 250},
+                    ],
+                ) as resumed_api, patch.object(
+                    cortex_assessment.time, "sleep"
+                ), contextlib.redirect_stdout(io.StringIO()):
+                    alerts = cortex_assessment.collect_alerts(cap=300)
+
+                self.assertEqual(len(alerts), 250)
+                self.assertEqual(
+                    resumed_api.call_args_list[0].args[1],
+                    {"request_data": {"search_from": 100, "search_to": 200}},
+                )
+                self.assertEqual(resumed_api.call_args_list[0].kwargs, {"timeout": 120})
+                cortex_assessment.clear_alert_checkpoint()
+                self.assertFalse(checkpoint.exists())
+            finally:
+                cortex_assessment.ALERTS_CHECKPOINT = original_checkpoint
+
+    def test_incident_pagination_reuses_first_page_and_logs_progress(self):
+        first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
+        second_page = [{"incident_id": f"incident-{index}"} for index in range(100, 200)]
+        third_page = [{"incident_id": f"incident-{index}"} for index in range(200, 250)]
+        output = io.StringIO()
+        with patch.object(
+            cortex_assessment,
+            "api",
+            side_effect=[
+                {"incidents": first_page, "total_count": 250},
+                {"incidents": second_page, "total_count": 250},
+                {"incidents": third_page, "total_count": 250},
+            ],
+        ) as api, patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(output):
+            incidents = cortex_assessment.collect_incidents(cap=300, size=100)
+
+        self.assertEqual(len(incidents), 250)
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(
+            api.call_args_list[1].args[1],
+            {"request_data": {"search_from": 100, "search_to": 200}},
+        )
+        self.assertEqual(
+            api.call_args_list[2].args[1],
+            {"request_data": {"search_from": 200, "search_to": 300}},
+        )
+        self.assertIn("fetching incidents batch 1 (search_from=100", output.getvalue())
+        self.assertIn("collected 200/250", output.getvalue())
+
+    def test_incident_pagination_reports_when_collection_cap_truncates_results(self):
+        first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
+        second_page = [{"incident_id": f"incident-{index}"} for index in range(100, 200)]
+        output = io.StringIO()
+        with patch.object(
+            cortex_assessment,
+            "api",
+            side_effect=[
+                {"incidents": first_page, "total_count": 250},
+                {"incidents": second_page, "total_count": 250},
+            ],
+        ), patch.object(cortex_assessment.time, "sleep"), contextlib.redirect_stdout(output):
+            incidents = cortex_assessment.collect_incidents(cap=200, size=100)
+
+        self.assertEqual(len(incidents), 200)
+        self.assertIn("Reached the 200-record incidents cap", output.getvalue())
+        self.assertIn("50 of 250 records were not fetched", output.getvalue())
 
     def test_collection_uses_documented_unpaged_scripts_request(self):
         with patch.object(cortex_assessment, "paged", side_effect=[[], []]), patch.object(

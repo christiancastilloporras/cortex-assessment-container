@@ -8,6 +8,7 @@ Salida: out/assessment.html  +  out/data.json
 Solo librería estándar de Python (sin pip).
 """
 import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html, http.client, math, gzip
+import zlib
 from datetime import datetime, timezone
 from cortex_api import CortexAPIError, post_json, response_error_detail
 from email.utils import parsedate_to_datetime
@@ -15,6 +16,12 @@ from email.utils import parsedate_to_datetime
 ROOT = os.path.dirname(os.path.abspath(__file__))
 API_MAX_ATTEMPTS = 3
 API_RETRY_MAX_DELAY = 15
+INCIDENT_PAGE_SIZE = 1000
+INCIDENT_DEFAULT_PAGE_SIZE = 100
+ALERT_PAGE_SIZE = 100
+ALERT_REQUEST_TIMEOUT = 120
+ALERT_CHECKPOINT_TTL = 24 * 60 * 60
+ALERTS_CHECKPOINT = os.path.join(ROOT, "out", ".alerts_checkpoint.json.gz")
 
 def load_env(path):
     env = {}
@@ -34,9 +41,9 @@ def _headers():
     return {"x-xdr-timestamp": ts, "x-xdr-nonce": n, "x-xdr-auth-id": KID,
             "Authorization": d, "Content-Type": "application/json"}
 
-def api(path, body):
+def api(path, body, timeout=60):
     try:
-        status, response = post_json(BASE, KID, KEY, path, body)
+        status, response = post_json(BASE, KID, KEY, path, body, timeout=timeout)
     except CortexAPIError as error:
         raise RuntimeError(str(error)) from error
     if status != 200:
@@ -48,26 +55,91 @@ def api(path, body):
         raise RuntimeError(f"Cortex API request to {path} returned an invalid response.")
     return response["reply"]
 
-def paged(path, key, cap=4000, size=100):
-    out, frm = [], 0
-    while frm < cap:
+def paged(
+    path,
+    key,
+    cap=4000,
+    size=100,
+    initial_page=None,
+    total_count=None,
+    timeout=60,
+    on_page=None,
+):
+    out = list(initial_page or [])[:cap]
+    frm = len(out)
+    request_size = size
+    minimum_request_size = min(size, INCIDENT_DEFAULT_PAGE_SIZE)
+    request_number = 0
+    known_total = total_count
+    if total_count is not None:
+        target = min(total_count, cap)
+    else:
+        target = cap
+
+    while frm < cap and len(out) < target:
+        page_to = min(frm + request_size, cap)
+        request_number += 1
+        print(
+            f"Cortex API: fetching {key} batch {request_number} "
+            f"(search_from={frm}, search_to={page_to}; "
+            f"{len(out)}/{target} collected, requesting up to {request_size})."
+        )
         try:
-            rep = api(path, {"request_data": {"search_from": frm, "search_to": frm + size}})
+            request_body = {"request_data": {"search_from": frm, "search_to": page_to}}
+            if timeout == 60:
+                rep = api(path, request_body)
+            else:
+                rep = api(path, request_body, timeout=timeout)
         except RuntimeError as error:
+            if request_size > minimum_request_size and any(
+                f"HTTP {status}" in str(error) for status in (400, 413)
+            ):
+                request_size = max(minimum_request_size, request_size // 2)
+                print(
+                    f"WARNING: Cortex rejected the requested {key} range; "
+                    f"retrying the same offset with request size {request_size}."
+                )
+                continue
             raise RuntimeError(
                 f"Failed fetching {key} page at search_from={frm}, "
-                f"search_to={frm + size}: {error}"
+                f"search_to={page_to}: {error}"
             ) from error
         chunk = rep.get(key, []) if isinstance(rep, dict) else rep
+        if not isinstance(chunk, list):
+            raise RuntimeError(f"Cortex API returned an invalid {key} page.")
+        if not chunk:
+            print(f"Cortex API: {key} returned no records at offset {frm}; stopping pagination.")
+            break
         out.extend(chunk)
         total = rep.get("total_count", len(out)) if isinstance(rep, dict) else len(out)
-        if len(chunk) < size or len(out) >= total:
+        known_total = total
+        target = min(total, cap)
+        print(
+            f"Cortex API: {key} batch {request_number} returned "
+            f"{len(chunk)} records; collected {min(len(out), target)}/{target} "
+            f"(API total {total})."
+        )
+        if on_page is not None:
+            on_page(frm, chunk, total, out)
+        if len(out) >= total or len(out) >= cap:
             break
-        frm += size
+        if len(chunk) < request_size:
+            request_size = max(1, len(chunk))
+            print(
+                f"Cortex API: {key} returned a smaller batch than requested; "
+                f"continuing with request size {request_size}."
+            )
+        frm += len(chunk)
         time.sleep(0.2)
-    return out
 
-def collect_incidents(cap=10000, size=100):
+    if known_total is not None and known_total > cap and len(out) >= cap:
+        print(
+            f"WARNING: Reached the {cap}-record {key} cap; "
+            f"{known_total - cap} of {known_total} records were not fetched."
+        )
+    return out[:cap]
+
+def collect_incidents(cap=10000, size=INCIDENT_PAGE_SIZE):
     """Fetch incidents in one response when supported, otherwise paginate."""
     path = "/public_api/v1/incidents/get_incidents/"
     print("Cortex API: requesting all incidents in one response.")
@@ -83,11 +155,108 @@ def collect_incidents(cap=10000, size=100):
     if len(incidents) >= min(total, cap):
         return incidents[:cap]
 
+    target = min(total, cap)
     print(
-        f"Cortex API returned {len(incidents)} of {total} incidents; "
-        "continuing with paginated requests."
+        f"Cortex API returned {len(incidents)} of {total} incidents. "
+        f"Paginating up to {target}; the first {len(incidents)} records are already collected."
     )
+    if len(incidents) == INCIDENT_DEFAULT_PAGE_SIZE:
+        return paged(
+            path,
+            "incidents",
+            cap=cap,
+            size=size,
+            initial_page=incidents,
+            total_count=total,
+        )
     return paged(path, "incidents", cap=cap, size=size)
+
+def _tenant_fingerprint():
+    return hashlib.sha256(f"{BASE}\0{KID}".encode()).hexdigest()
+
+def _load_alert_checkpoint(cap, size):
+    if not os.path.isfile(ALERTS_CHECKPOINT):
+        return [], None, None
+    try:
+        with gzip.open(ALERTS_CHECKPOINT, "rt", encoding="utf-8") as f:
+            checkpoint = json.load(f)
+    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, zlib.error) as error:
+        print(f"WARNING: Ignoring unreadable alert checkpoint: {error}")
+        os.remove(ALERTS_CHECKPOINT)
+        return [], None, None
+
+    created_at = checkpoint.get("created_at") if isinstance(checkpoint, dict) else None
+    total = checkpoint.get("total_count") if isinstance(checkpoint, dict) else None
+    alerts = checkpoint.get("alerts") if isinstance(checkpoint, dict) else None
+    valid = (
+        isinstance(checkpoint, dict)
+        and checkpoint.get("tenant") == _tenant_fingerprint()
+        and checkpoint.get("cap") == cap
+        and checkpoint.get("page_size") == size
+        and isinstance(created_at, (int, float))
+        and 0 <= time.time() - created_at < ALERT_CHECKPOINT_TTL
+        and isinstance(total, int)
+        and isinstance(alerts, list)
+        and len(alerts) <= cap
+    )
+    if not valid:
+        print("WARNING: Alert checkpoint is expired or belongs to different settings; starting fresh.")
+        os.remove(ALERTS_CHECKPOINT)
+        return [], None, None
+    return alerts, total, created_at
+
+def _save_alert_checkpoint(alerts, total, cap, size, created_at):
+    os.makedirs(os.path.dirname(ALERTS_CHECKPOINT), exist_ok=True)
+    temporary_path = ALERTS_CHECKPOINT + ".tmp"
+    try:
+        with gzip.open(temporary_path, "wt", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "tenant": _tenant_fingerprint(),
+                    "created_at": created_at,
+                    "cap": cap,
+                    "page_size": size,
+                    "total_count": total,
+                    "alerts": alerts[:cap],
+                },
+                f,
+                ensure_ascii=False,
+            )
+        os.replace(temporary_path, ALERTS_CHECKPOINT)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+def clear_alert_checkpoint():
+    if os.path.exists(ALERTS_CHECKPOINT):
+        os.remove(ALERTS_CHECKPOINT)
+        print("Cortex API: removed completed alert checkpoint.")
+
+def collect_alerts(cap=10000, size=ALERT_PAGE_SIZE, timeout=ALERT_REQUEST_TIMEOUT):
+    alerts, total, created_at = _load_alert_checkpoint(cap, size)
+    if alerts:
+        target = min(total, cap)
+        print(
+            f"Cortex API: resuming alert collection at search_from={len(alerts)} "
+            f"({len(alerts)}/{target} already collected)."
+        )
+    else:
+        created_at = time.time()
+        print("Cortex API: starting alert collection.")
+
+    def save_page(offset, chunk, total_count, collected):
+        _save_alert_checkpoint(collected, total_count, cap, size, created_at)
+
+    return paged(
+        "/public_api/v1/alerts/get_alerts/",
+        "alerts",
+        cap=cap,
+        size=size,
+        initial_page=alerts,
+        total_count=total,
+        timeout=timeout,
+        on_page=save_page,
+    )
 
 # ── Collect ─────────────────────────────────────────────────────────
 def collect():
@@ -98,7 +267,7 @@ def collect():
     incidents = collect_incidents(cap=10000)
     print(f"  {len(incidents)} incidentes")
     print("Jalando alertas…")
-    alerts = paged("/public_api/v1/alerts/get_alerts/", "alerts", cap=10000)
+    alerts = collect_alerts(cap=10000)
     print(f"  {len(alerts)} alertas")
     print("Jalando versiones / scripts / device-control…")
     versions = api("/public_api/v1/distributions/get_versions/", {"request_data": {}})
@@ -374,6 +543,7 @@ if __name__ == "__main__":
         json.dump({"assessment": assessment}, f, indent=2, default=str)
     with open(os.path.join(outdir, "assessment.html"), "w") as f:
         f.write(render(assessment, meta))
+    clear_alert_checkpoint()
     print(f"\n✅ Madurez global: {assessment['overall']}% ({assessment['level']})")
     for d in assessment["dims"]:
         print(f"   {d['icon']} {d['name']}: {d['score']}%")
