@@ -12,11 +12,13 @@ packages on your computer.
 
 ## Dependencies and image build
 
-The Python app uses only the Python standard library and its local modules; no
-`requirements.txt`, pip packages, Node.js, or compiler toolchain is needed.
-The Dockerfile installs Alpine's `ca-certificates` package so Python can verify
-the Cortex XDR HTTPS API. The first image build needs network access to pull
-`python:3.12-alpine` and download that Alpine package.
+The app's HTTP client dependencies are pinned in `requirements.txt` and
+installed during the Docker image build. It uses urllib3 for pooled HTTPS
+connections and orjson for API request/response JSON. The Dockerfile also
+installs Alpine's `ca-certificates` package so Python can verify the Cortex XDR
+HTTPS API. The first image build needs network access to pull
+`python:3.12-alpine`, download the Alpine package, and install the pinned Python
+packages.
 
 ## 1. Start the container
 

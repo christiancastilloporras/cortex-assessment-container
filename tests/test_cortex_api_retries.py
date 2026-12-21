@@ -7,8 +7,10 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
-import urllib.error
+import urllib3
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import call, patch
 
 
@@ -36,30 +38,78 @@ with tempfile.TemporaryDirectory() as temp_dir:
 
 
 class FakeResponse:
-    def __init__(self, reply, content_encoding=None):
+    def __init__(self, reply, status=200, content_encoding=None, headers=None):
         self.payload = json.dumps({"reply": reply}).encode()
-        self.status = 200
+        self.status = status
+        self.reason = "Test response"
         if content_encoding == "gzip":
             self.payload = gzip.compress(self.payload)
         self.headers = {"Content-Encoding": content_encoding} if content_encoding else {}
+        self.headers.update(headers or {})
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, traceback):
-        return False
-
-    def read(self):
+    def read(self, decode_content=False):
         return self.payload
+
+    def release_conn(self):
+        pass
 
 
 class CortexApiRetryTests(unittest.TestCase):
+    def test_api_uses_orjson_body_and_reuses_keep_alive_connection(self):
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            client_ports = []
+            request_bodies = []
+
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                self.request_bodies.append(self.rfile.read(length))
+                self.client_ports.append(self.client_address[1])
+                payload = b'{"reply":{"ok":true}}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            results = [
+                cortex_api.post_json(
+                    f"http://127.0.0.1:{server.server_port}",
+                    "test-id",
+                    "test-key",
+                    "/api",
+                    {"page": page},
+                    logger=lambda message: None,
+                )
+                for page in (1, 2)
+            ]
+        finally:
+            server.shutdown()
+            server.server_close()
+            server_thread.join()
+            cortex_api.HTTP_POOL.clear()
+
+        self.assertEqual(results, [(200, {"reply": {"ok": True}})] * 2)
+        self.assertEqual(
+            KeepAliveHandler.request_bodies,
+            [b'{"page":1}', b'{"page":2}'],
+        )
+        self.assertEqual(len(KeepAliveHandler.client_ports), 2)
+        self.assertEqual(len(set(KeepAliveHandler.client_ports)), 1)
+
     def test_xql_start_network_failure_is_not_retried(self):
         with patch.object(cortex_api, "_headers", return_value={}), patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError("connection reset"),
-        ) as urlopen, contextlib.redirect_stdout(io.StringIO()):
+            cortex_api.HTTP_POOL,
+            "request",
+            side_effect=urllib3.exceptions.ProtocolError("connection reset"),
+        ) as request, contextlib.redirect_stdout(io.StringIO()):
             status, response = xql._api(
                 "/public_api/v1/xql/start_xql_query/",
                 {"request_data": {"query": "dataset = xdr_data | limit 1"}},
@@ -69,7 +119,7 @@ class CortexApiRetryTests(unittest.TestCase):
 
         self.assertEqual(status, 0)
         self.assertIn("failed after 1 attempt(s)", response)
-        urlopen.assert_called_once()
+        request.assert_called_once()
 
     def test_xql_query_start_is_not_replayed_after_ambiguous_network_failure(self):
         results = [
@@ -90,7 +140,7 @@ class CortexApiRetryTests(unittest.TestCase):
     def test_api_requests_and_decodes_gzip_response(self):
         response = FakeResponse({"ok": True}, content_encoding="gzip")
         output = io.StringIO()
-        with patch.object(cortex_api.urllib.request, "urlopen", return_value=response), contextlib.redirect_stdout(output):
+        with patch.object(cortex_api.HTTP_POOL, "request", return_value=response), contextlib.redirect_stdout(output):
             result = cortex_assessment.api("/public_api/v1/alerts/get_alerts/", {})
 
         self.assertEqual(result, {"ok": True})
@@ -102,18 +152,20 @@ class CortexApiRetryTests(unittest.TestCase):
         truncated = FakeResponse({"ok": False}, content_encoding="gzip")
         truncated.payload = truncated.payload[:-8]
         with patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
+            cortex_api.HTTP_POOL,
+            "request",
             side_effect=[truncated, FakeResponse({"ok": True}, content_encoding="gzip")],
-        ) as urlopen, patch.object(cortex_api.time, "sleep"), contextlib.redirect_stdout(
+        ) as request, patch.object(cortex_api.time, "sleep"), contextlib.redirect_stdout(
             io.StringIO()
         ):
             result = cortex_assessment.api("/public_api/v1/alerts/get_alerts/", {})
 
         self.assertEqual(result, {"ok": True})
-        self.assertEqual(urlopen.call_count, 2)
-        request = urlopen.call_args.args[0]
-        self.assertEqual(request.get_header("Accept-encoding"), "gzip")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(
+            request.call_args_list[0].kwargs["headers"]["Accept-Encoding"],
+            "gzip",
+        )
 
     def test_incidents_are_fetched_in_one_request_when_api_returns_all(self):
         incidents = [{"incident_id": f"incident-{index}"} for index in range(250)]
@@ -374,10 +426,13 @@ class CortexApiRetryTests(unittest.TestCase):
         ]
         output = io.StringIO()
         with patch.object(cortex_api, "_headers", side_effect=headers), patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
-            side_effect=[urllib.error.URLError("network error"), response],
-        ) as urlopen, patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(output):
+            cortex_api.HTTP_POOL,
+            "request",
+            side_effect=[
+                urllib3.exceptions.ReadTimeoutError(None, "/api", "network error"),
+                response,
+            ],
+        ) as request, patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(output):
             incidents = cortex_assessment.paged(
                 "/public_api/v1/incidents/get_incidents/",
                 "incidents",
@@ -386,11 +441,10 @@ class CortexApiRetryTests(unittest.TestCase):
             )
 
         self.assertEqual(incidents, [{"incident_id": "incident-1"}])
-        self.assertEqual(urlopen.call_count, 2)
-        requests = [call.args[0] for call in urlopen.call_args_list]
+        self.assertEqual(request.call_count, 2)
         request_nonces = [
-            {key.lower(): value for key, value in request.header_items()}["x-xdr-nonce"]
-            for request in requests
+            request_call.kwargs["headers"]["x-xdr-nonce"]
+            for request_call in request.call_args_list
         ]
         self.assertEqual(request_nonces, ["nonce-1", "nonce-2"])
         sleep.assert_called_once_with(1)
@@ -398,17 +452,13 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertIn("attempt 2/3", output.getvalue())
 
     def test_rate_limit_retries_after_server_delay(self):
-        rate_limit = urllib.error.HTTPError(
-            "https://tenant.example/api",
-            429,
-            "Too Many Requests",
-            {"Retry-After": "4"},
-            io.BytesIO(),
-        )
         with patch.object(cortex_api, "_headers", return_value={}), patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
-            side_effect=[rate_limit, FakeResponse({"ok": True})],
+            cortex_api.HTTP_POOL,
+            "request",
+            side_effect=[
+                FakeResponse({"error": "rate limited"}, status=429, headers={"Retry-After": "4"}),
+                FakeResponse({"ok": True}),
+            ],
         ), patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(
             io.StringIO()
         ):
@@ -418,17 +468,13 @@ class CortexApiRetryTests(unittest.TestCase):
         sleep.assert_called_once_with(4.0)
 
     def test_retry_after_delay_is_capped(self):
-        rate_limit = urllib.error.HTTPError(
-            "https://tenant.example/api",
-            503,
-            "Service Unavailable",
-            {"Retry-After": "60"},
-            io.BytesIO(),
-        )
         with patch.object(cortex_api, "_headers", return_value={}), patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
-            side_effect=[rate_limit, FakeResponse({"ok": True})],
+            cortex_api.HTTP_POOL,
+            "request",
+            side_effect=[
+                FakeResponse({"error": "unavailable"}, status=503, headers={"Retry-After": "60"}),
+                FakeResponse({"ok": True}),
+            ],
         ), patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(
             io.StringIO()
         ):
@@ -438,28 +484,23 @@ class CortexApiRetryTests(unittest.TestCase):
         sleep.assert_called_once_with(cortex_api.MAX_RETRY_DELAY)
 
     def test_permission_error_is_not_retried(self):
-        forbidden = urllib.error.HTTPError(
-            "https://tenant.example/api",
-            403,
-            "Forbidden",
-            {},
-            io.BytesIO(),
-        )
         with patch.object(cortex_api, "_headers", return_value={}), patch.object(
-            cortex_api.urllib.request, "urlopen", side_effect=forbidden
-        ) as urlopen, contextlib.redirect_stdout(io.StringIO()):
+            cortex_api.HTTP_POOL,
+            "request",
+            return_value=FakeResponse({"error": "Forbidden"}, status=403),
+        ) as request, contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "failed with HTTP 403"):
                 cortex_assessment.api("/public_api/v1/incidents/get_incidents/", {})
 
-        urlopen.assert_called_once()
+        request.assert_called_once()
 
     def test_exhausted_network_retries_raise_actionable_error(self):
         output = io.StringIO()
         with patch.object(cortex_api, "_headers", return_value={}), patch.object(
-            cortex_api.urllib.request,
-            "urlopen",
-            side_effect=urllib.error.URLError("network error"),
-        ) as urlopen, patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(
+            cortex_api.HTTP_POOL,
+            "request",
+            side_effect=urllib3.exceptions.ReadTimeoutError(None, "/api", "network error"),
+        ) as request, patch.object(cortex_api.time, "sleep") as sleep, contextlib.redirect_stdout(
             output
         ):
             with self.assertRaisesRegex(
@@ -475,7 +516,7 @@ class CortexApiRetryTests(unittest.TestCase):
                     size=100,
                 )
 
-        self.assertEqual(urlopen.call_count, 3)
+        self.assertEqual(request.call_count, 3)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
         self.assertEqual(output.getvalue().count("Retrying Cortex API request"), 2)
 
