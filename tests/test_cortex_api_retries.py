@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -27,8 +28,11 @@ with tempfile.TemporaryDirectory() as temp_dir:
 
 
 class FakeResponse:
-    def __init__(self, reply):
+    def __init__(self, reply, content_encoding=None):
         self.payload = json.dumps({"reply": reply}).encode()
+        if content_encoding == "gzip":
+            self.payload = gzip.compress(self.payload)
+        self.headers = {"Content-Encoding": content_encoding} if content_encoding else {}
 
     def __enter__(self):
         return self
@@ -41,6 +45,55 @@ class FakeResponse:
 
 
 class CortexApiRetryTests(unittest.TestCase):
+    def test_api_requests_and_decodes_gzip_response(self):
+        response = FakeResponse({"ok": True}, content_encoding="gzip")
+        with patch.object(cortex_assessment, "_headers", return_value={}), patch.object(
+            cortex_assessment.urllib.request, "urlopen", return_value=response
+        ) as urlopen:
+            result = cortex_assessment.api("/public_api/v1/alerts/get_alerts/", {})
+
+        self.assertEqual(result, {"ok": True})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            {key.lower(): value for key, value in request.header_items()}["accept-encoding"],
+            "gzip",
+        )
+
+    def test_incidents_are_fetched_in_one_request_when_api_returns_all(self):
+        incidents = [{"incident_id": f"incident-{index}"} for index in range(250)]
+        with patch.object(
+            cortex_assessment,
+            "api",
+            return_value={"incidents": incidents, "total_count": len(incidents)},
+        ) as api, contextlib.redirect_stdout(io.StringIO()):
+            result = cortex_assessment.collect_incidents(cap=10000)
+
+        self.assertEqual(result, incidents)
+        api.assert_called_once_with(
+            "/public_api/v1/incidents/get_incidents/",
+            {"request_data": {}},
+        )
+
+    def test_incidents_fall_back_to_pagination_when_initial_response_is_partial(self):
+        with patch.object(
+            cortex_assessment,
+            "api",
+            return_value={"incidents": [{"incident_id": "first"}], "total_count": 250},
+        ), patch.object(
+            cortex_assessment,
+            "paged",
+            return_value=[{"incident_id": f"incident-{index}"} for index in range(250)],
+        ) as paged, contextlib.redirect_stdout(io.StringIO()):
+            result = cortex_assessment.collect_incidents(cap=10000)
+
+        self.assertEqual(len(result), 250)
+        paged.assert_called_once_with(
+            "/public_api/v1/incidents/get_incidents/",
+            "incidents",
+            cap=10000,
+            size=100,
+        )
+
     def test_incident_page_retries_network_error_with_fresh_signed_headers(self):
         response = FakeResponse({
             "incidents": [{"incident_id": "incident-1"}],
@@ -72,7 +125,6 @@ class CortexApiRetryTests(unittest.TestCase):
         ]
         self.assertEqual(request_nonces, ["nonce-1", "nonce-2"])
         sleep.assert_called_once_with(1)
-        self.assertIn("attempt 1/3", output.getvalue())
         self.assertIn("Retrying Cortex API request", output.getvalue())
         self.assertIn("attempt 2/3", output.getvalue())
 

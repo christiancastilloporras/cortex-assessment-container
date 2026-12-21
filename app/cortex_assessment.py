@@ -7,7 +7,7 @@ Uso:  python3 cortex_assessment.py            (usa .env)
 Salida: out/assessment.html  +  out/data.json
 Solo librería estándar de Python (sin pip).
 """
-import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html, http.client, math
+import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html, http.client, math, gzip
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -69,12 +69,16 @@ def _api_error_detail(error):
 def api(path, body):
     for attempt in range(API_MAX_ATTEMPTS):
         last_error = None
-        print(f"Cortex API POST {path} (attempt {attempt + 1}/{API_MAX_ATTEMPTS})", flush=True)
+        headers = _headers()
+        headers["Accept-Encoding"] = "gzip"
         req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(),
-                                     headers=_headers(), method="POST")
+                                     headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
-                return json.loads(r.read().decode())["reply"]
+                response = r.read()
+                if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                    response = gzip.decompress(response)
+                return json.loads(response.decode())["reply"]
         except urllib.error.HTTPError as error:
             last_error = error
             retryable = error.code == 408 or error.code == 429 or 500 <= error.code < 600
@@ -132,13 +136,35 @@ def paged(path, key, cap=4000, size=100):
         time.sleep(0.2)
     return out
 
+def collect_incidents(cap=10000, size=100):
+    """Fetch incidents in one response when supported, otherwise paginate."""
+    path = "/public_api/v1/incidents/get_incidents/"
+    print("Cortex API: requesting all incidents in one response.")
+    try:
+        response = api(path, {"request_data": {}})
+    except RuntimeError as error:
+        raise RuntimeError(f"Failed fetching incidents: {error}") from error
+
+    incidents = response.get("incidents", []) if isinstance(response, dict) else []
+    if not isinstance(incidents, list):
+        raise RuntimeError("Cortex API returned an invalid incidents list.")
+    total = response.get("total_count", len(incidents)) if isinstance(response, dict) else len(incidents)
+    if len(incidents) >= min(total, cap):
+        return incidents[:cap]
+
+    print(
+        f"Cortex API returned {len(incidents)} of {total} incidents; "
+        "continuing with paginated requests."
+    )
+    return paged(path, "incidents", cap=cap, size=size)
+
 # ── Collect ─────────────────────────────────────────────────────────
 def collect():
     print("Jalando endpoints…")
     endpoints = paged("/public_api/v1/endpoints/get_endpoint/", "endpoints", cap=10000)
     print(f"  {len(endpoints)} endpoints")
     print("Jalando incidentes…")
-    incidents = paged("/public_api/v1/incidents/get_incidents/", "incidents", cap=10000)
+    incidents = collect_incidents(cap=10000)
     print(f"  {len(incidents)} incidentes")
     print("Jalando alertas…")
     alerts = paged("/public_api/v1/alerts/get_alerts/", "alerts", cap=10000)
