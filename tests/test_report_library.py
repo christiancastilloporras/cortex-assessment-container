@@ -1,5 +1,6 @@
 import importlib.util
 import pathlib
+import sys
 import tempfile
 import threading
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "app"))
 APP_PATH = ROOT / "app" / "app.py"
 SPEC = importlib.util.spec_from_file_location("assessment_app", APP_PATH)
 assessment_app = importlib.util.module_from_spec(SPEC)
@@ -141,6 +143,24 @@ class ReportLibraryTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+    def test_connection_test_uses_shared_cortex_client(self):
+        with patch.object(assessment_app, "post_json", return_value=(200, {})) as post_json:
+            result = assessment_app.test_conn(
+                "https://tenant.example/",
+                "10",
+                "test-key",
+            )
+
+        self.assertEqual(result, (True, ""))
+        post_json.assert_called_once_with(
+            "https://tenant.example/",
+            "10",
+            "test-key",
+            "/public_api/v1/endpoints/get_endpoints/",
+            {"request_data": {}},
+            timeout=30,
+        )
 
 
 if __name__ == "__main__":

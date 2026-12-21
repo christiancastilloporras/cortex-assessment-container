@@ -1,6 +1,7 @@
 """XQL para Cortex XDR: helper de consultas + descubrimiento de datasets
 (valida qué fuentes de telemetría están realmente ingiriendo)."""
-import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os
+import time, os
+from cortex_api import CortexAPIError, post_json
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -15,23 +16,30 @@ def _env(p):
 E = _env(os.environ.get("CORTEX_ENV_FILE", os.path.join(ROOT, ".env")))
 KEY, KID, BASE = E["CORTEX_API_KEY"], E["CORTEX_API_KEY_ID"], E["CORTEX_FQDN"].rstrip("/")
 
-def _H():
-    n = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(64)); ts = str(int(time.time()) * 1000)
-    return {"x-xdr-timestamp": ts, "x-xdr-nonce": n, "x-xdr-auth-id": KID,
-            "Authorization": hashlib.sha256((KEY + n + ts).encode()).hexdigest(), "Content-Type": "application/json"}
-
-def _api(path, body):
-    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), headers=_H(), method="POST")
+def _api(path, body, retry_network_errors=True, retry_server_errors=True):
     try:
-        with urllib.request.urlopen(req, timeout=40, context=ssl.create_default_context()) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()[:150]
+        return post_json(
+            BASE,
+            KID,
+            KEY,
+            path,
+            body,
+            timeout=40,
+            retry_network_errors=retry_network_errors,
+            retry_server_errors=retry_server_errors,
+        )
+    except CortexAPIError as error:
+        return 0, str(error)
 
 def run_xql(query, tw_from=None, wait=30):
     """Ejecuta una consulta XQL y regresa (status, rows). status: SUCCESS/FAIL/PENDING."""
     body = {"request_data": {"query": query}}
-    s, r = _api("/public_api/v1/xql/start_xql_query/", body)
+    s, r = _api(
+        "/public_api/v1/xql/start_xql_query/",
+        body,
+        retry_network_errors=False,
+        retry_server_errors=False,
+    )
     if s != 200:
         return "FAIL", [], str(r)
     qid = r["reply"]

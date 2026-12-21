@@ -76,6 +76,13 @@ If the connection test fails, check that the URL includes `https://`, the Key
 ID and full key are correct, the key has the necessary read permissions, and
 the Docker host can reach the tenant API.
 
+The API client requests gzip responses and decompresses them when returned;
+transient transport/rate-limit failures use bounded retries. Cortex XDR limits
+tenants to 10 API requests per second across integrations. Alert results are
+limited to 100 per request, so collecting the configured 10,000-alert sample
+can require up to 100 sequential requests; this page-size limit cannot be
+bypassed safely with concurrency.
+
 ## 4. View the reports
 
 The standard single-tenant workflow generates:

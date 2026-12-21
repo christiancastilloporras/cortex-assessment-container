@@ -6,11 +6,12 @@ Formulario que pide credenciales + consola de progreso en vivo. El backend
 
 Uso:  python3 app.py     → abre http://localhost:8765
 """
-import os, sys, ssl, json, hashlib, secrets, string, time, threading, webbrowser, html, re, shutil
-import urllib.request, urllib.error, urllib.parse
+import os, sys, json, secrets, time, threading, webbrowser, html, re, shutil
+import urllib.parse
 from subprocess import Popen, PIPE, STDOUT
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
+from cortex_api import CortexAPIError, post_json, response_error_detail
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 ENV = os.environ.get("CORTEX_ENV_FILE", os.path.join(ROOT, ".env"))
@@ -323,19 +324,22 @@ def read_env():
     return d
 
 def test_conn(base, kid, key):
-    n = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(64))
-    ts = str(int(time.time()) * 1000)
-    h = {"x-xdr-timestamp": ts, "x-xdr-nonce": n, "x-xdr-auth-id": kid,
-         "Authorization": hashlib.sha256((key + n + ts).encode()).hexdigest(), "Content-Type": "application/json"}
-    req = urllib.request.Request(base.rstrip("/") + "/public_api/v1/endpoints/get_endpoints/",
-                                 data=json.dumps({"request_data": {}}).encode(), headers=h, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=30, context=ssl.create_default_context()) as r:
-            return r.status == 200, ""
-    except urllib.error.HTTPError as e:
-        return False, f"No autorizado (HTTP {e.code}). Revisa ID, key completa (128 chars) y rol/IP."
-    except Exception as e:
-        return False, str(e)
+        status, response = post_json(
+            base,
+            kid,
+            key,
+            "/public_api/v1/endpoints/get_endpoints/",
+            {"request_data": {}},
+            timeout=30,
+        )
+    except CortexAPIError as error:
+        return False, str(error)
+    if status == 200:
+        return True, ""
+    if status in (401, 403):
+        return False, f"No autorizado (HTTP {status}). Revisa ID, key completa (128 chars) y rol/IP."
+    return False, f"Cortex API devolvió HTTP {status}: {response_error_detail(response)}"
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
