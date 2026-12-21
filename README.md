@@ -83,6 +83,12 @@ limited to 100 per request, so collecting the configured 10,000-alert sample
 can require up to 100 sequential requests; this page-size limit cannot be
 bypassed safely with concurrency.
 
+Assessment progress is written both to the browser console and to the
+container's stdout. API logs include the endpoint, attempt, HTTP status,
+duration, and response size; they do not include credentials or response data.
+If the browser stream disconnects, the assessment continues and its diagnostics
+remain available in `docker compose logs -f`.
+
 ## 4. View the reports
 
 The standard single-tenant workflow generates:
@@ -155,10 +161,10 @@ repository in your Docker Hub account before the first run.
   key, API role permissions, outbound network access, and any tenant IP
   allowlist.
 - **Assessment fails while collecting incidents or other API data:** the
-  progress console shows the API path, pagination range, attempt number, and
-  underlying network error. Transient errors are retried up to three times;
-  persistent failures include the final cause to help diagnose tenant or
-  network connectivity.
+  progress console and container logs show the API path, pagination range,
+  attempt number, request duration, and underlying network error. Transient
+  errors are retried up to three times; persistent failures include the final
+  cause to help diagnose tenant or network connectivity.
 - **A report is unavailable:** wait for generation to finish and check the
   progress output in the browser or `docker compose logs`.
 

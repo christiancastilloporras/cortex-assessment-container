@@ -89,10 +89,14 @@ class CortexApiRetryTests(unittest.TestCase):
 
     def test_api_requests_and_decodes_gzip_response(self):
         response = FakeResponse({"ok": True}, content_encoding="gzip")
-        with patch.object(cortex_api.urllib.request, "urlopen", return_value=response) as urlopen:
+        output = io.StringIO()
+        with patch.object(cortex_api.urllib.request, "urlopen", return_value=response), contextlib.redirect_stdout(output):
             result = cortex_assessment.api("/public_api/v1/alerts/get_alerts/", {})
 
         self.assertEqual(result, {"ok": True})
+        self.assertIn("POST /public_api/v1/alerts/get_alerts/", output.getvalue())
+        self.assertIn("returned HTTP 200", output.getvalue())
+        self.assertNotIn("test-key", output.getvalue())
 
     def test_truncated_gzip_response_is_retried(self):
         truncated = FakeResponse({"ok": False}, content_encoding="gzip")

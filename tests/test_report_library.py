@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import pathlib
 import sys
 import tempfile
@@ -9,6 +10,7 @@ import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+from contextlib import redirect_stdout
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -125,9 +127,10 @@ class ReportLibraryTests(unittest.TestCase):
             "customer": "Test Customer",
         }).encode()
         try:
-            with patch.object(assessment_app, "test_conn", return_value=(True, "")), patch.object(
-                assessment_app, "Popen", return_value=FakeProcess()
-            ):
+            console = io.StringIO()
+            with redirect_stdout(console), patch.object(
+                assessment_app, "test_conn", return_value=(True, "")
+            ), patch.object(assessment_app, "Popen", return_value=FakeProcess()):
                 with urllib.request.urlopen(
                     f"http://127.0.0.1:{server.server_port}/generate", data=body
                 ) as response:
@@ -137,6 +140,8 @@ class ReportLibraryTests(unittest.TestCase):
             self.assertEqual(len(runs), 1)
             self.assertEqual(runs[0]["customer"], "Test Customer")
             self.assertIn(f"@@DONE:{runs[0]['id']}@@", output)
+            self.assertIn("[assessment] $ corporate_report.py", console.getvalue())
+            self.assertIn("[assessment] step complete", console.getvalue())
             self.assertEqual(env_file.read_text(encoding="utf-8").splitlines()[0], "CORTEX_API_KEY=test-key")
         finally:
             assessment_app.ENV = original_env
@@ -160,6 +165,27 @@ class ReportLibraryTests(unittest.TestCase):
             "/public_api/v1/endpoints/get_endpoints/",
             {"request_data": {}},
             timeout=30,
+        )
+
+    def test_connection_test_forwards_api_logs_to_console_callback(self):
+        logs = []
+        with patch.object(assessment_app, "post_json", return_value=(200, {})) as post_json:
+            result = assessment_app.test_conn(
+                "https://tenant.example/",
+                "10",
+                "test-key",
+                logger=logs.append,
+            )
+
+        self.assertEqual(result, (True, ""))
+        post_json.assert_called_once_with(
+            "https://tenant.example/",
+            "10",
+            "test-key",
+            "/public_api/v1/endpoints/get_endpoints/",
+            {"request_data": {}},
+            timeout=30,
+            logger=logs.append,
         )
 
 

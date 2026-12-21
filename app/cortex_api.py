@@ -21,6 +21,13 @@ class CortexAPIError(RuntimeError):
     pass
 
 
+def _log(message, logger):
+    if logger is None:
+        print(message, flush=True)
+    else:
+        logger(message)
+
+
 def _headers(api_key_id, api_key):
     nonce = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(64))
     timestamp = str(int(time.time() * 1000))
@@ -110,6 +117,7 @@ def post_json(
     timeout=60,
     retry_network_errors=True,
     retry_server_errors=True,
+    logger=None,
 ):
     url = base.rstrip("/") + "/" + path.lstrip("/")
     for attempt in range(MAX_ATTEMPTS):
@@ -120,18 +128,38 @@ def post_json(
             headers=_headers(api_key_id, api_key),
             method="POST",
         )
+        started = time.monotonic()
+        _log(
+            f"Cortex API: POST {path} (attempt {attempt + 1}/{MAX_ATTEMPTS}).",
+            logger,
+        )
         try:
             with urllib.request.urlopen(
                 request,
                 timeout=timeout,
                 context=ssl.create_default_context(),
             ) as response:
-                return response.status, _decode_body(response.headers, response.read())
+                body_bytes = response.read()
+                payload = _decode_body(response.headers, body_bytes)
+                _log(
+                    f"Cortex API: POST {path} returned HTTP {response.status} "
+                    f"in {time.monotonic() - started:.2f}s "
+                    f"({len(body_bytes)} response bytes).",
+                    logger,
+                )
+                return response.status, payload
         except urllib.error.HTTPError as error:
             try:
-                payload = _decode_body(error.headers, error.read())
+                body_bytes = error.read()
+                payload = _decode_body(error.headers, body_bytes)
             finally:
                 error.close()
+            _log(
+                f"Cortex API: POST {path} returned HTTP {error.code} "
+                f"in {time.monotonic() - started:.2f}s "
+                f"({len(body_bytes)} response bytes).",
+                logger,
+            )
             retryable = error.code == 429 or (
                 retry_server_errors and (error.code == 408 or 500 <= error.code < 600)
             )
@@ -175,9 +203,9 @@ def post_json(
         delay = _retry_delay(attempt, retry_error) if isinstance(
             retry_error, urllib.error.HTTPError
         ) else min(2 ** attempt, MAX_RETRY_DELAY)
-        print(
+        _log(
             f"Retrying Cortex API request to {path} after {detail} "
             f"(attempt {attempt + 2}/{MAX_ATTEMPTS}, wait {delay:g}s).",
-            flush=True,
+            logger,
         )
         time.sleep(delay)

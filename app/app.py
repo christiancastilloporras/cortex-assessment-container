@@ -82,7 +82,7 @@ f.addEventListener('submit',async(e)=>{
       let parts=buf.split('\\n');buf=parts.pop();for(const p of parts)handle(p);}
     handle(buf);
     if(con.querySelector('.err'))btn.disabled=false;
-  }catch(err){log('ERROR '+err.message);btn.disabled=false;}
+  }catch(err){log('ERROR Se interrumpió la conexión con la aplicación: '+err.message+'. Revisa la consola del contenedor con docker compose logs -f.');btn.disabled=false;}
 });
 </script></body></html>"""
 
@@ -323,15 +323,18 @@ def read_env():
                 k, v = l.split("=", 1); d[k.strip()] = v.strip()
     return d
 
-def test_conn(base, kid, key):
+def test_conn(base, kid, key, logger=None):
     try:
+        options = {"timeout": 30}
+        if logger is not None:
+            options["logger"] = logger
         status, response = post_json(
             base,
             kid,
             key,
             "/public_api/v1/endpoints/get_endpoints/",
             {"request_data": {}},
-            timeout=30,
+            **options,
         )
     except CortexAPIError as error:
         return False, str(error)
@@ -343,7 +346,7 @@ def test_conn(base, kid, key):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
-        pass
+        print(f"[http] {self.address_string()} {a[0] % a[1:]}", flush=True)
 
     def _send(self, code, body, ctype="text/html; charset=utf-8"):
         b = body.encode("utf-8")
@@ -396,11 +399,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
+        client_connected = True
+
         def emit(line):
+            nonlocal client_connected
+            print(f"[assessment] {line}", flush=True)
+            if not client_connected:
+                return
             try:
                 self.wfile.write((line + "\n").encode()); self.wfile.flush()
-            except Exception:
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                client_connected = False
+                print(
+                    "[assessment] Browser progress stream disconnected; "
+                    "continuing and logging to container console.",
+                    flush=True,
+                )
 
         if not (fqdn and kid and key):
             emit("ERROR Faltan datos (URL, ID o Key)."); return
@@ -409,12 +423,21 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             emit("Conectando al tenant…")
-            ok, err = test_conn(fqdn, kid, key)
+            ok, err = test_conn(
+                fqdn,
+                kid,
+                key,
+                logger=lambda message: emit("[Cortex API] " + message),
+            )
             if not ok:
                 emit("ERROR " + err); return
             emit("✅ Conexión OK.")
-            with open(ENV, "w") as fp:
-                fp.write(f"CORTEX_API_KEY={key}\nCORTEX_API_KEY_ID={kid}\nCORTEX_FQDN={fqdn}\n")
+            try:
+                with open(ENV, "w") as fp:
+                    fp.write(f"CORTEX_API_KEY={key}\nCORTEX_API_KEY_ID={kid}\nCORTEX_FQDN={fqdn}\n")
+            except OSError as error:
+                emit(f"ERROR No se pudieron guardar las credenciales: {error}")
+                return
             env = os.environ.copy(); env["CLIENTE"] = customer or "Cliente"
 
             steps = [("corporate_report.py", False), ("generate_healthcheck_json.py", True), ("inject_prefilled.py", True)]
@@ -423,12 +446,16 @@ class Handler(BaseHTTPRequestHandler):
                 if use_cache:
                     e2["USE_CACHE"] = "1"
                 emit(f"$ {script}")
-                p = Popen([sys.executable, script], cwd=ROOT, env=e2, stdout=PIPE, stderr=STDOUT, text=True, bufsize=1)
+                try:
+                    p = Popen([sys.executable, script], cwd=ROOT, env=e2, stdout=PIPE, stderr=STDOUT, text=True, bufsize=1)
+                except OSError as error:
+                    emit(f"ERROR No se pudo iniciar {script}: {error}")
+                    return
                 for line in p.stdout:
                     emit(line.rstrip())
                 p.wait()
                 if p.returncode != 0:
-                    emit("ERROR fallo en " + script); return
+                    emit(f"ERROR fallo en {script} (exit code {p.returncode})"); return
             try:
                 run_id = archive_reports(customer or "Cliente")
             except OSError as e:
