@@ -23,7 +23,9 @@ packages.
 ## 1. Start the container
 
 Open a terminal in the root of this folder (the directory containing
-`compose.yaml`) and run:
+`compose.yaml`). Choose either a local build or the prebuilt Docker Hub image.
+
+### Build from source
 
 ```sh
 docker compose up --build
@@ -45,6 +47,40 @@ Stop the container with Ctrl+C in the foreground, or run:
 ```sh
 docker compose down
 ```
+
+### Use the prebuilt image
+
+The prebuilt image is published as
+[`ccastilloporras/cortex-assessment-container:latest`](https://hub.docker.com/r/ccastilloporras/cortex-assessment-container).
+To run it with Docker Compose, use the additional
+[`compose.prebuilt.yaml`](./compose.prebuilt.yaml) file:
+
+```sh
+docker compose -f compose.prebuilt.yaml up -d
+docker compose -f compose.prebuilt.yaml logs -f
+```
+
+Compose pulls the latest image when starting. Stop it with:
+
+```sh
+docker compose -f compose.prebuilt.yaml down
+```
+
+Alternatively, run the prebuilt image directly with Docker:
+
+```sh
+docker run --pull=always --detach \
+  --name cortex-assessment \
+  --publish 8765:8765 \
+  --volume assessment-data:/data \
+  --volume assessment-reports:/app/out \
+  --restart unless-stopped \
+  ccastilloporras/cortex-assessment-container:latest
+```
+
+Follow its logs with `docker logs -f cortex-assessment`; stop it with
+`docker stop cortex-assessment`. Both run methods persist credentials and
+reports in Docker volumes.
 
 ## 2. Prepare Cortex XDR API credentials
 

@@ -1,0 +1,14 @@
+services:
+  cortex-assessment:
+    image: ccastilloporras/cortex-assessment-container:latest
+    pull_policy: always
+    ports:
+      - "8765:8765"
+    volumes:
+      - assessment-data:/data
+      - assessment-reports:/app/out
+    restart: unless-stopped
+
+volumes:
+  assessment-data:
+  assessment-reports:
