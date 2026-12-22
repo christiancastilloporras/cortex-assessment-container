@@ -1,11 +1,14 @@
 FROM python:3.12-alpine
 
+ARG BUILD_REVISION=local
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     CORTEX_ENV_FILE=/data/.env \
     HEALTHCHECK_TEMPLATE=/app/healthcheck_template.html \
     HOST=0.0.0.0 \
-    OPEN_BROWSER=0
+    OPEN_BROWSER=0 \
+    BUILD_REVISION=${BUILD_REVISION}
 
 WORKDIR /app
 

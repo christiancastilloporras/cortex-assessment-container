@@ -148,6 +148,27 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertIn("returned HTTP 200", output.getvalue())
         self.assertNotIn("test-key", output.getvalue())
 
+    def test_http_error_logs_safe_cortex_error_fields(self):
+        response = FakeResponse(
+            {"err_code": "PERMISSION_DENIED", "err_msg": "XQL access denied"},
+            status=403,
+        )
+        logs = []
+        with patch.object(cortex_api.HTTP_POOL, "request", return_value=response):
+            status, _ = cortex_api.post_json(
+                "https://tenant.example",
+                "10",
+                "test-key",
+                "/public_api/v1/xql/start_xql_query/",
+                {"request_data": {"query": "dataset = xdr_data | limit 1"}},
+                logger=logs.append,
+            )
+
+        self.assertEqual(status, 403)
+        self.assertTrue(any("err_code=PERMISSION_DENIED" in line for line in logs))
+        self.assertTrue(any("err_msg=XQL access denied" in line for line in logs))
+        self.assertFalse(any("test-key" in line for line in logs))
+
     def test_truncated_gzip_response_is_retried(self):
         truncated = FakeResponse({"ok": False}, content_encoding="gzip")
         truncated.payload = truncated.payload[:-8]
@@ -179,7 +200,11 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertEqual(result, incidents)
         api.assert_called_once_with(
             "/public_api/v1/incidents/get_incidents/",
-            {"request_data": {}},
+            {
+                "request_data": {
+                    "sort": {"field": "creation_time", "keyword": "desc"}
+                }
+            },
         )
 
     def test_incidents_fall_back_to_pagination_when_initial_response_is_partial(self):
@@ -200,6 +225,7 @@ class CortexApiRetryTests(unittest.TestCase):
             "incidents",
             cap=10000,
             size=1000,
+            sort={"field": "creation_time", "keyword": "desc"},
         )
 
     def test_incident_collection_uses_larger_windows_when_supported(self):
@@ -232,11 +258,23 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertEqual(api.call_count, 4)
         self.assertEqual(
             api.call_args_list[1].args[1],
-            {"request_data": {"search_from": 100, "search_to": 1100}},
+            {
+                "request_data": {
+                    "search_from": 100,
+                    "search_to": 1100,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
         self.assertEqual(
             api.call_args_list[2].args[1],
-            {"request_data": {"search_from": 1100, "search_to": 2100}},
+            {
+                "request_data": {
+                    "search_from": 1100,
+                    "search_to": 2100,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
 
     def test_incident_pagination_retries_smaller_window_when_large_range_is_rejected(self):
@@ -259,11 +297,23 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertEqual(api.call_count, 3)
         self.assertEqual(
             api.call_args_list[1].args[1],
-            {"request_data": {"search_from": 100, "search_to": 1000}},
+            {
+                "request_data": {
+                    "search_from": 100,
+                    "search_to": 1000,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
         self.assertEqual(
             api.call_args_list[2].args[1],
-            {"request_data": {"search_from": 100, "search_to": 600}},
+            {
+                "request_data": {
+                    "search_from": 100,
+                    "search_to": 600,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
 
     def test_incident_pagination_adapts_to_actual_response_size_without_skipping(self):
@@ -290,18 +340,34 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertEqual(api.call_count, 3)
         self.assertEqual(
             api.call_args_list[1].args[1],
-            {"request_data": {"search_from": 100, "search_to": 1100}},
+            {
+                "request_data": {
+                    "search_from": 100,
+                    "search_to": 1100,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
         self.assertEqual(
             api.call_args_list[2].args[1],
-            {"request_data": {"search_from": 200, "search_to": 300}},
+            {
+                "request_data": {
+                    "search_from": 200,
+                    "search_to": 300,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
 
     def test_alert_collection_resumes_from_saved_page_after_failure(self):
         original_checkpoint = cortex_assessment.ALERTS_CHECKPOINT
+        original_legacy_checkpoint = cortex_assessment.LEGACY_ALERTS_CHECKPOINT
         with tempfile.TemporaryDirectory() as temp_dir:
             checkpoint = pathlib.Path(temp_dir) / "alerts.json.gz"
             cortex_assessment.ALERTS_CHECKPOINT = str(checkpoint)
+            cortex_assessment.LEGACY_ALERTS_CHECKPOINT = str(
+                pathlib.Path(temp_dir) / "legacy-alerts.json.gz"
+            )
             first_page = [{"alert_id": f"alert-{index}"} for index in range(100)]
             second_page = [{"alert_id": f"alert-{index}"} for index in range(100, 200)]
             final_page = [{"alert_id": f"alert-{index}"} for index in range(200, 250)]
@@ -322,7 +388,11 @@ class CortexApiRetryTests(unittest.TestCase):
                 self.assertTrue(checkpoint.is_file())
                 self.assertEqual(api.call_args_list[0].kwargs, {"timeout": 120})
                 self.assertEqual(api.call_args_list[1].args[1], {
-                    "request_data": {"search_from": 100, "search_to": 200}
+                    "request_data": {
+                        "search_from": 100,
+                        "search_to": 200,
+                        "sort": {"field": "creation_time", "keyword": "desc"},
+                    }
                 })
 
                 with patch.object(
@@ -340,13 +410,89 @@ class CortexApiRetryTests(unittest.TestCase):
                 self.assertEqual(len(alerts), 250)
                 self.assertEqual(
                     resumed_api.call_args_list[0].args[1],
-                    {"request_data": {"search_from": 100, "search_to": 200}},
+                    {
+                        "request_data": {
+                            "search_from": 100,
+                            "search_to": 200,
+                            "sort": {"field": "creation_time", "keyword": "desc"},
+                        }
+                    },
                 )
                 self.assertEqual(resumed_api.call_args_list[0].kwargs, {"timeout": 120})
                 cortex_assessment.clear_alert_checkpoint()
                 self.assertFalse(checkpoint.exists())
             finally:
                 cortex_assessment.ALERTS_CHECKPOINT = original_checkpoint
+                cortex_assessment.LEGACY_ALERTS_CHECKPOINT = original_legacy_checkpoint
+
+    def test_raw_data_cache_checks_tenant_cap_and_content_integrity(self):
+        original_cache = cortex_assessment.RAW_DATA_CACHE
+        original_metadata = cortex_assessment.RAW_DATA_CACHE_METADATA
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cortex_assessment.RAW_DATA_CACHE = str(pathlib.Path(temp_dir) / "raw_data.json")
+            cortex_assessment.RAW_DATA_CACHE_METADATA = str(
+                pathlib.Path(temp_dir) / ".raw_data_cache.json"
+            )
+            try:
+                data = {"alerts": [{"alert_id": "a1"}]}
+                cortex_assessment.save_raw_data_cache(data, cap=1000)
+
+                loaded = cortex_assessment.load_raw_data_cache(cap=1000)
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded[0], data)
+                self.assertIsNone(cortex_assessment.load_raw_data_cache(cap=10000))
+                with patch.object(
+                    cortex_assessment,
+                    "collect",
+                    side_effect=AssertionError("valid cache should skip collection"),
+                ):
+                    reused, _, was_reused = cortex_assessment.load_or_collect_raw_data(
+                        cap=1000,
+                        use_cache=True,
+                    )
+                self.assertEqual(reused, data)
+                self.assertTrue(was_reused)
+
+                with open(cortex_assessment.RAW_DATA_CACHE, "ab") as data_file:
+                    data_file.write(b"corrupt")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertIsNone(cortex_assessment.load_raw_data_cache(cap=1000))
+            finally:
+                cortex_assessment.RAW_DATA_CACHE = original_cache
+                cortex_assessment.RAW_DATA_CACHE_METADATA = original_metadata
+
+    def test_xql_source_discovery_marks_failed_probe_as_unverified(self):
+        original_candidates = xql.CANDIDATE_DATASETS
+        xql.CANDIDATE_DATASETS = {"Test category": ["restricted_dataset"]}
+        try:
+            with patch.object(
+                xql,
+                "run_xql",
+                return_value=("FAIL", [], "HTTP 403: err_msg=access denied"),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                result = xql.discover_sources()
+        finally:
+            xql.CANDIDATE_DATASETS = original_candidates
+
+        self.assertIsNone(result["Test category"]["active"])
+        self.assertEqual(result["Test category"]["status"], "unverified")
+        self.assertIn("HTTP 403", result["Test category"]["error"])
+
+    def test_xql_source_discovery_distinguishes_empty_from_failed_probe(self):
+        original_candidates = xql.CANDIDATE_DATASETS
+        xql.CANDIDATE_DATASETS = {"Test category": ["empty_dataset"]}
+        try:
+            with patch.object(
+                xql,
+                "run_xql",
+                return_value=("SUCCESS", [], ""),
+            ), contextlib.redirect_stdout(io.StringIO()):
+                result = xql.discover_sources()
+        finally:
+            xql.CANDIDATE_DATASETS = original_candidates
+
+        self.assertFalse(result["Test category"]["active"])
+        self.assertEqual(result["Test category"]["status"], "no_data")
 
     def test_incident_pagination_reuses_first_page_and_logs_progress(self):
         first_page = [{"incident_id": f"incident-{index}"} for index in range(100)]
@@ -368,11 +514,23 @@ class CortexApiRetryTests(unittest.TestCase):
         self.assertEqual(api.call_count, 3)
         self.assertEqual(
             api.call_args_list[1].args[1],
-            {"request_data": {"search_from": 100, "search_to": 200}},
+            {
+                "request_data": {
+                    "search_from": 100,
+                    "search_to": 200,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
         self.assertEqual(
             api.call_args_list[2].args[1],
-            {"request_data": {"search_from": 200, "search_to": 300}},
+            {
+                "request_data": {
+                    "search_from": 200,
+                    "search_to": 300,
+                    "sort": {"field": "creation_time", "keyword": "desc"},
+                }
+            },
         )
         self.assertIn("fetching incidents batch 1 (search_from=100", output.getvalue())
         self.assertIn("collected 200/250", output.getvalue())

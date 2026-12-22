@@ -8,6 +8,7 @@ Salida: out/assessment.html  +  out/data.json
 Solo librería estándar de Python (sin pip).
 """
 import hashlib, json, secrets, string, time, ssl, urllib.request, urllib.error, os, html, http.client, math, gzip
+import sqlite3
 import zlib
 from datetime import datetime, timezone
 from cortex_api import CortexAPIError, post_json, response_error_detail
@@ -21,7 +22,12 @@ INCIDENT_DEFAULT_PAGE_SIZE = 100
 ALERT_PAGE_SIZE = 100
 ALERT_REQUEST_TIMEOUT = 120
 ALERT_CHECKPOINT_TTL = 24 * 60 * 60
-ALERTS_CHECKPOINT = os.path.join(ROOT, "out", ".alerts_checkpoint.json.gz")
+ALERTS_CHECKPOINT = os.path.join(ROOT, "out", ".alerts_checkpoint.sqlite3")
+LEGACY_ALERTS_CHECKPOINT = os.path.join(ROOT, "out", ".alerts_checkpoint.json.gz")
+RAW_DATA_CACHE = os.path.join(ROOT, "out", "raw_data.json")
+RAW_DATA_CACHE_METADATA = os.path.join(ROOT, "out", ".raw_data_cache.json")
+RAW_DATA_CACHE_TTL = 24 * 60 * 60
+RAW_DATA_CACHE_SCHEMA = 1
 
 def load_env(path):
     env = {}
@@ -64,6 +70,8 @@ def paged(
     total_count=None,
     timeout=60,
     on_page=None,
+    sort=None,
+    filters=None,
 ):
     out = list(initial_page or [])[:cap]
     frm = len(out)
@@ -86,6 +94,10 @@ def paged(
         )
         try:
             request_body = {"request_data": {"search_from": frm, "search_to": page_to}}
+            if sort is not None:
+                request_body["request_data"]["sort"] = sort
+            if filters is not None:
+                request_body["request_data"]["filters"] = filters
             if timeout == 60:
                 rep = api(path, request_body)
             else:
@@ -120,7 +132,12 @@ def paged(
             f"(API total {total})."
         )
         if on_page is not None:
-            on_page(frm, chunk, total, out)
+            checkpoint_started = time.monotonic()
+            on_page(frm, chunk, total)
+            print(
+                f"Cortex API: {key} checkpoint saved in "
+                f"{time.monotonic() - checkpoint_started:.2f}s."
+            )
         if len(out) >= total or len(out) >= cap:
             break
         if len(chunk) < request_size:
@@ -142,9 +159,10 @@ def paged(
 def collect_incidents(cap=10000, size=INCIDENT_PAGE_SIZE):
     """Fetch incidents in one response when supported, otherwise paginate."""
     path = "/public_api/v1/incidents/get_incidents/"
+    sort = {"field": "creation_time", "keyword": "desc"}
     print("Cortex API: requesting all incidents in one response.")
     try:
-        response = api(path, {"request_data": {}})
+        response = api(path, {"request_data": {"sort": sort}})
     except RuntimeError as error:
         raise RuntimeError(f"Failed fetching incidents: {error}") from error
 
@@ -168,68 +186,242 @@ def collect_incidents(cap=10000, size=INCIDENT_PAGE_SIZE):
             size=size,
             initial_page=incidents,
             total_count=total,
+            sort=sort,
         )
-    return paged(path, "incidents", cap=cap, size=size)
+    return paged(path, "incidents", cap=cap, size=size, sort=sort)
 
 def _tenant_fingerprint():
     return hashlib.sha256(f"{BASE}\0{KID}".encode()).hexdigest()
 
-def _load_alert_checkpoint(cap, size):
-    if not os.path.isfile(ALERTS_CHECKPOINT):
-        return [], None, None
-    try:
-        with gzip.open(ALERTS_CHECKPOINT, "rt", encoding="utf-8") as f:
-            checkpoint = json.load(f)
-    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, zlib.error) as error:
-        print(f"WARNING: Ignoring unreadable alert checkpoint: {error}")
-        os.remove(ALERTS_CHECKPOINT)
-        return [], None, None
 
-    created_at = checkpoint.get("created_at") if isinstance(checkpoint, dict) else None
-    total = checkpoint.get("total_count") if isinstance(checkpoint, dict) else None
-    alerts = checkpoint.get("alerts") if isinstance(checkpoint, dict) else None
+def load_raw_data_cache(cap):
+    try:
+        with open(RAW_DATA_CACHE_METADATA, encoding="utf-8") as metadata_file:
+            metadata = json.load(metadata_file)
+        with open(RAW_DATA_CACHE, "rb") as data_file:
+            data_bytes = data_file.read()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        print(f"WARNING: Cannot read saved assessment data cache: {error}")
+        return None
+
     valid = (
-        isinstance(checkpoint, dict)
-        and checkpoint.get("tenant") == _tenant_fingerprint()
-        and checkpoint.get("cap") == cap
-        and checkpoint.get("page_size") == size
-        and isinstance(created_at, (int, float))
-        and 0 <= time.time() - created_at < ALERT_CHECKPOINT_TTL
-        and isinstance(total, int)
-        and isinstance(alerts, list)
-        and len(alerts) <= cap
+        isinstance(metadata, dict)
+        and metadata.get("schema") == RAW_DATA_CACHE_SCHEMA
+        and metadata.get("tenant") == _tenant_fingerprint()
+        and metadata.get("cap") == cap
+        and isinstance(metadata.get("created_at"), (int, float))
+        and 0 <= time.time() - metadata["created_at"] < RAW_DATA_CACHE_TTL
+        and metadata.get("sha256") == hashlib.sha256(data_bytes).hexdigest()
     )
     if not valid:
-        print("WARNING: Alert checkpoint is expired or belongs to different settings; starting fresh.")
-        os.remove(ALERTS_CHECKPOINT)
-        return [], None, None
+        print(
+            "WARNING: Saved assessment data is expired, incomplete, or belongs "
+            "to different tenant/settings; collecting fresh data."
+        )
+        return None
+    try:
+        data = json.loads(data_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        print(f"WARNING: Saved assessment data is invalid: {error}")
+        return None
+    if not isinstance(data, dict):
+        print("WARNING: Saved assessment data has an invalid structure.")
+        return None
+    return data, metadata
+
+
+def save_raw_data_cache(data, cap):
+    os.makedirs(os.path.dirname(RAW_DATA_CACHE), exist_ok=True)
+    data_temporary_path = RAW_DATA_CACHE + ".tmp"
+    metadata_temporary_path = RAW_DATA_CACHE_METADATA + ".tmp"
+    data_bytes = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+    metadata = {
+        "schema": RAW_DATA_CACHE_SCHEMA,
+        "tenant": _tenant_fingerprint(),
+        "cap": cap,
+        "created_at": time.time(),
+        "sha256": hashlib.sha256(data_bytes).hexdigest(),
+    }
+    try:
+        with open(data_temporary_path, "wb") as data_file:
+            data_file.write(data_bytes)
+        with open(metadata_temporary_path, "w", encoding="utf-8") as metadata_file:
+            json.dump(metadata, metadata_file)
+        os.replace(data_temporary_path, RAW_DATA_CACHE)
+        os.replace(metadata_temporary_path, RAW_DATA_CACHE_METADATA)
+    finally:
+        for temporary_path in (data_temporary_path, metadata_temporary_path):
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+    return metadata
+
+
+def load_or_collect_raw_data(cap, use_cache=False):
+    if use_cache:
+        cached = load_raw_data_cache(cap)
+        if cached is not None:
+            data, metadata = cached
+            cached_at = datetime.fromtimestamp(
+                metadata["created_at"], timezone.utc
+            ).isoformat()
+            print(f"Cortex API: reusing validated data cache created at {cached_at}.")
+            return data, metadata, True
+
+    data = collect(cap=cap)
+    metadata = save_raw_data_cache(data, cap)
+    print("Cortex API: saved collected data cache (valid for up to 24 hours).")
+    return data, metadata, False
+
+
+def _valid_alert_checkpoint(metadata, cap, size):
+    created_at = metadata.get("created_at") if isinstance(metadata, dict) else None
+    return (
+        isinstance(metadata, dict)
+        and metadata.get("tenant") == _tenant_fingerprint()
+        and metadata.get("cap") == cap
+        and metadata.get("page_size") == size
+        and isinstance(created_at, (int, float))
+        and 0 <= time.time() - created_at < ALERT_CHECKPOINT_TTL
+        and isinstance(metadata.get("total_count"), int)
+    )
+
+
+def _remove_alert_checkpoint(path):
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def _save_alert_checkpoint(offset, chunk, total, cap, size, created_at):
+    os.makedirs(os.path.dirname(ALERTS_CHECKPOINT), exist_ok=True)
+    connection = sqlite3.connect(ALERTS_CHECKPOINT, timeout=30)
+    try:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS metadata "
+            "(id INTEGER PRIMARY KEY CHECK (id = 1), tenant TEXT NOT NULL, "
+            "created_at REAL NOT NULL, cap INTEGER NOT NULL, "
+            "page_size INTEGER NOT NULL, total_count INTEGER NOT NULL)"
+        )
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS pages "
+            "(page_offset INTEGER PRIMARY KEY, record_count INTEGER NOT NULL, "
+            "payload BLOB NOT NULL)"
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO metadata "
+            "(id, tenant, created_at, cap, page_size, total_count) "
+            "VALUES (1, ?, ?, ?, ?, ?)",
+            (_tenant_fingerprint(), created_at, cap, size, total),
+        )
+        payload = gzip.compress(
+            json.dumps(chunk, ensure_ascii=False, default=str).encode("utf-8")
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO pages (page_offset, record_count, payload) "
+            "VALUES (?, ?, ?)",
+            (offset, len(chunk), payload),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _load_legacy_alert_checkpoint(cap, size):
+    if not os.path.isfile(LEGACY_ALERTS_CHECKPOINT):
+        return None
+    try:
+        with gzip.open(LEGACY_ALERTS_CHECKPOINT, "rt", encoding="utf-8") as checkpoint_file:
+            checkpoint = json.load(checkpoint_file)
+    except (OSError, EOFError, UnicodeDecodeError, json.JSONDecodeError, zlib.error) as error:
+        print(f"WARNING: Ignoring unreadable legacy alert checkpoint: {error}")
+        _remove_alert_checkpoint(LEGACY_ALERTS_CHECKPOINT)
+        return None
+
+    alerts = checkpoint.get("alerts") if isinstance(checkpoint, dict) else None
+    total = checkpoint.get("total_count") if isinstance(checkpoint, dict) else None
+    if (
+        not _valid_alert_checkpoint(checkpoint, cap, size)
+        or not isinstance(alerts, list)
+        or len(alerts) > cap
+    ):
+        print("WARNING: Legacy alert checkpoint is expired or incompatible; starting fresh.")
+        _remove_alert_checkpoint(LEGACY_ALERTS_CHECKPOINT)
+        return None
+
+    created_at = checkpoint["created_at"]
+    _save_alert_checkpoint(0, alerts, total, cap, size, created_at)
+    _remove_alert_checkpoint(LEGACY_ALERTS_CHECKPOINT)
+    print("Cortex API: migrated the saved alert checkpoint to incremental storage.")
     return alerts, total, created_at
 
-def _save_alert_checkpoint(alerts, total, cap, size, created_at):
-    os.makedirs(os.path.dirname(ALERTS_CHECKPOINT), exist_ok=True)
-    temporary_path = ALERTS_CHECKPOINT + ".tmp"
+
+def _load_alert_checkpoint(cap, size):
+    if not os.path.isfile(ALERTS_CHECKPOINT):
+        legacy_checkpoint = _load_legacy_alert_checkpoint(cap, size)
+        return legacy_checkpoint if legacy_checkpoint is not None else ([], None, None)
+
+    connection = None
     try:
-        with gzip.open(temporary_path, "wt", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "tenant": _tenant_fingerprint(),
-                    "created_at": created_at,
-                    "cap": cap,
-                    "page_size": size,
-                    "total_count": total,
-                    "alerts": alerts[:cap],
-                },
-                f,
-                ensure_ascii=False,
-            )
-        os.replace(temporary_path, ALERTS_CHECKPOINT)
+        connection = sqlite3.connect(ALERTS_CHECKPOINT, timeout=30)
+        row = connection.execute(
+            "SELECT tenant, created_at, cap, page_size, total_count "
+            "FROM metadata WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            raise ValueError("checkpoint metadata is missing")
+        metadata = {
+            "tenant": row[0],
+            "created_at": row[1],
+            "cap": row[2],
+            "page_size": row[3],
+            "total_count": row[4],
+        }
+        if not _valid_alert_checkpoint(metadata, cap, size):
+            raise ValueError("checkpoint is expired or belongs to different settings")
+
+        alerts = []
+        expected_offset = 0
+        pages = connection.execute(
+            "SELECT page_offset, record_count, payload "
+            "FROM pages ORDER BY page_offset"
+        )
+        for offset, record_count, payload in pages:
+            if offset != expected_offset:
+                raise ValueError(f"checkpoint page gap at offset {expected_offset}")
+            chunk = json.loads(gzip.decompress(payload))
+            if not isinstance(chunk, list) or len(chunk) != record_count:
+                raise ValueError(f"invalid saved alert page at offset {offset}")
+            alerts.extend(chunk)
+            expected_offset += record_count
+        if len(alerts) > cap:
+            raise ValueError("checkpoint exceeds the configured alert cap")
+        return alerts, metadata["total_count"], metadata["created_at"]
+    except (
+        sqlite3.Error,
+        OSError,
+        EOFError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        zlib.error,
+        ValueError,
+    ) as error:
+        print(f"WARNING: Ignoring invalid alert checkpoint: {error}")
+        if connection is not None:
+            connection.close()
+            connection = None
+        _remove_alert_checkpoint(ALERTS_CHECKPOINT)
+        legacy_checkpoint = _load_legacy_alert_checkpoint(cap, size)
+        return legacy_checkpoint if legacy_checkpoint is not None else ([], None, None)
     finally:
-        if os.path.exists(temporary_path):
-            os.remove(temporary_path)
+        if connection is not None:
+            connection.close()
 
 def clear_alert_checkpoint():
-    if os.path.exists(ALERTS_CHECKPOINT):
-        os.remove(ALERTS_CHECKPOINT)
+    checkpoint_removed = os.path.exists(ALERTS_CHECKPOINT)
+    _remove_alert_checkpoint(ALERTS_CHECKPOINT)
+    _remove_alert_checkpoint(LEGACY_ALERTS_CHECKPOINT)
+    if checkpoint_removed:
         print("Cortex API: removed completed alert checkpoint.")
 
 def collect_alerts(cap=10000, size=ALERT_PAGE_SIZE, timeout=ALERT_REQUEST_TIMEOUT):
@@ -244,8 +436,8 @@ def collect_alerts(cap=10000, size=ALERT_PAGE_SIZE, timeout=ALERT_REQUEST_TIMEOU
         created_at = time.time()
         print("Cortex API: starting alert collection.")
 
-    def save_page(offset, chunk, total_count, collected):
-        _save_alert_checkpoint(collected, total_count, cap, size, created_at)
+    def save_page(offset, chunk, total_count):
+        _save_alert_checkpoint(offset, chunk, total_count, cap, size, created_at)
 
     return paged(
         "/public_api/v1/alerts/get_alerts/",
@@ -256,25 +448,87 @@ def collect_alerts(cap=10000, size=ALERT_PAGE_SIZE, timeout=ALERT_REQUEST_TIMEOU
         total_count=total,
         timeout=timeout,
         on_page=save_page,
+        sort={"field": "creation_time", "keyword": "desc"},
     )
 
+
+def requested_collection_cap():
+    value = os.environ.get("ASSESSMENT_CAP", "10000")
+    try:
+        cap = int(value)
+    except ValueError as error:
+        raise RuntimeError(f"Invalid ASSESSMENT_CAP value: {value!r}") from error
+    if cap not in (1000, 10000):
+        raise RuntimeError("ASSESSMENT_CAP must be either 1000 or 10000.")
+    return cap
+
+
+def _timed_phase(name, operation):
+    started = time.monotonic()
+    try:
+        result = operation()
+    except Exception:
+        print(f"Cortex API: {name} phase failed after {time.monotonic() - started:.2f}s.")
+        raise
+    print(f"Cortex API: {name} phase completed in {time.monotonic() - started:.2f}s.")
+    return result
+
+
 # ── Collect ─────────────────────────────────────────────────────────
-def collect():
+def collect(cap=10000):
+    started = time.monotonic()
+    print(
+        f"Cortex API: starting full assessment collection "
+        f"(up to {cap:,} records per collection)."
+    )
     print("Jalando endpoints…")
-    endpoints = paged("/public_api/v1/endpoints/get_endpoint/", "endpoints", cap=10000)
+    endpoints = _timed_phase(
+        "endpoints",
+        lambda: paged("/public_api/v1/endpoints/get_endpoint/", "endpoints", cap=cap),
+    )
     print(f"  {len(endpoints)} endpoints")
     print("Jalando incidentes…")
-    incidents = collect_incidents(cap=10000)
+    incidents = _timed_phase("incidents", lambda: collect_incidents(cap=cap))
     print(f"  {len(incidents)} incidentes")
     print("Jalando alertas…")
-    alerts = collect_alerts(cap=10000)
+    alerts = _timed_phase("alerts", lambda: collect_alerts(cap=cap))
     print(f"  {len(alerts)} alertas")
     print("Jalando versiones / scripts / device-control…")
-    versions = api("/public_api/v1/distributions/get_versions/", {"request_data": {}})
-    scripts = api("/public_api/v1/scripts/get_scripts/", {"request_data": {"filters": []}})
-    dc = api("/public_api/v1/device_control/get_violations/", {"request_data": {"search_from": 0, "search_to": 1}})
-    return dict(endpoints=endpoints, incidents=incidents, alerts=alerts, versions=versions,
-                scripts=scripts, device_control=dc)
+    versions = _timed_phase(
+        "versions",
+        lambda: api("/public_api/v1/distributions/get_versions/", {"request_data": {}}),
+    )
+    scripts = _timed_phase(
+        "scripts",
+        lambda: api("/public_api/v1/scripts/get_scripts/", {"request_data": {"filters": []}}),
+    )
+    dc = _timed_phase(
+        "device-control",
+        lambda: api(
+            "/public_api/v1/device_control/get_violations/",
+            {"request_data": {"search_from": 0, "search_to": 1}},
+        ),
+    )
+    elapsed = time.monotonic() - started
+    print(
+        f"Cortex API: collection complete in {elapsed:.2f}s "
+        f"(endpoints={len(endpoints)}, incidents={len(incidents)}, alerts={len(alerts)})."
+    )
+    return {
+        "endpoints": endpoints,
+        "incidents": incidents,
+        "alerts": alerts,
+        "versions": versions,
+        "scripts": scripts,
+        "device_control": dc,
+        "_collection": {
+            "cap": cap,
+            "collected_at": datetime.now(timezone.utc).isoformat(),
+            "alert_sort": "creation_time desc",
+            "incident_sort": "creation_time desc",
+            "elapsed_seconds": round(elapsed, 2),
+        },
+    }
 
 # ── Helpers ─────────────────────────────────────────────────────────
 def vtuple(v):

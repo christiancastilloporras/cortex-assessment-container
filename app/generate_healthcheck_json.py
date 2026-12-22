@@ -7,7 +7,15 @@ El catálogo (9 módulos, 81 checks y sus pesos) se PARSEA de la propia plantill
 para que el state tenga la estructura exacta que espera el HTML.
 """
 import json, os, re, datetime, time
-from cortex_assessment import collect, pct, days_since, latest_versions, vtuple, OS_MAP
+from cortex_assessment import (
+    days_since,
+    latest_versions,
+    load_or_collect_raw_data,
+    pct,
+    requested_collection_cap,
+    vtuple,
+    OS_MAP,
+)
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.environ.get(
@@ -124,6 +132,8 @@ def autofill(module, item, M):
     if module == "Integraciones":
         def ds(cat, label):
             active = src.get(cat, False)
+            if active is None:
+                return None
             return (2 if active else 0), f"[API/XQL] {label}: {'ingesta detectada ✅' if active else 'sin telemetría detectada'}."
         if item == "NGFWs" or ("NGFW" in item and "IOT" not in item):
             return ds("NGFW / Red", "NGFW Palo Alto")
@@ -153,30 +163,49 @@ def autofill(module, item, M):
 
     return None
 
+
+def _source_validation_comment(module, item, metrics_data):
+    if module != "Integraciones":
+        return None
+    category = None
+    if item == "NGFWs" or ("NGFW" in item and "IOT" not in item):
+        category = "NGFW / Red"
+    elif "Office 365" in item or "Microsoft 365 Email" in item:
+        category = "Correo O365"
+    elif "Azure" in item:
+        category = "Cloud - Azure"
+    elif "Google Cloud" in item or "Google Workspace" in item:
+        category = "Cloud - GCP"
+    elif "Amazon S3" in item or "Cloudtrail" in item:
+        category = "Cloud - AWS"
+    info = metrics_data.get("source_details", {}).get(category, {})
+    if info.get("active") is None:
+        return (
+            "⚠ XQL no pudo validar esta fuente; no se debe interpretar como "
+            f"ausencia de telemetría. Detalle: {info.get('error') or info.get('status')}."
+        )
+    return None
+
+
 def main():
     cat = parse_catalog(TEMPLATE)
     print("Catálogo:", sum(len(m['items']) for m in cat), "checks en", len(cat), "módulos")
-    raw = os.path.join(ROOT, "out", "raw_data.json")
-    if os.environ.get("USE_CACHE") and os.path.exists(raw):
-        print("(usando caché out/raw_data.json)")
-        data = json.load(open(raw))
-    else:
-        data = collect()
+    cap = requested_collection_cap()
+    data, _, _ = load_or_collect_raw_data(
+        cap,
+        use_cache=os.environ.get("USE_CACHE") == "1",
+    )
     M = metrics(data)
 
-    # Fuentes de telemetría vía XQL (cacheado en out/xql_sources.json)
-    xqlcache = os.path.join(ROOT, "out", "xql_sources.json")
-    if os.environ.get("USE_CACHE") and os.path.exists(xqlcache):
-        M["sources"] = json.load(open(xqlcache))
-    else:
-        try:
-            import xql
-            print("Descubriendo fuentes vía XQL…")
-            M["sources"] = {c: info["active"] for c, info in xql.discover_sources().items()}
-            os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
-            json.dump(M["sources"], open(xqlcache, "w"))
-        except Exception as e:
-            print("XQL no disponible:", e); M["sources"] = {}
+    import xql
+    print("Descubriendo fuentes vía XQL…")
+    M["source_details"] = xql.load_or_discover_sources(
+        reuse_cache=os.environ.get("USE_CACHE") == "1"
+    )
+    M["sources"] = {
+        category: info.get("active")
+        for category, info in M["source_details"].items()
+    }
 
     # Usuarios & Roles (solo si la key tiene permiso RBAC; si no, 403 → se salta)
     try:
@@ -210,7 +239,8 @@ def main():
                 filled += 1
             else:
                 row.append({"req": 1, "peso_i": peso, "score": 0,
-                            "comment": "⚠ Revisar en consola — no visible por API pública"})
+                            "comment": _source_validation_comment(mod["name"], item_name, M)
+                            or "⚠ Revisar en consola — no visible por API pública"})
         state.append(row)
 
     out = {

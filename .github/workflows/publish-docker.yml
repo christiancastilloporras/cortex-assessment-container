@@ -28,6 +28,8 @@ jobs:
         with:
           context: .
           push: true
+          build-args: |
+            BUILD_REVISION=${{ github.sha }}
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/cortex-assessment-container:${{ github.sha }}
             ${{ secrets.DOCKERHUB_USERNAME }}/cortex-assessment-container:latest

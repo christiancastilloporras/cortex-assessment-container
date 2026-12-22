@@ -33,8 +33,10 @@ FORM = """<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8">
 .brand{font-size:10px;letter-spacing:3px;text-transform:uppercase;color:var(--text2);font-weight:600}
 h1{font-size:22px;margin:6px 0 4px}h1 span{color:var(--accent)}p.sub{color:var(--text2);font-size:13px;margin-bottom:22px}
 label{display:block;font-size:11px;text-transform:uppercase;letter-spacing:1px;color:var(--text2);margin:14px 0 5px}
-input{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:11px 14px;color:var(--text);font-size:14px;outline:none}
-input:focus{border-color:var(--accent)}
+input,select{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:11px 14px;color:var(--text);font-size:14px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+input[type=checkbox]{width:auto;margin-right:8px}
+.checklabel{display:flex;align-items:center;text-transform:none;letter-spacing:0;font-size:13px}
 button{width:100%;margin-top:24px;background:var(--accent);color:#03210f;border:none;border-radius:8px;padding:13px;font-size:15px;font-weight:700;cursor:pointer}
 button:hover{filter:brightness(1.1)}button:disabled{opacity:.5;cursor:wait}
 .note{font-size:11px;color:var(--text2);margin-top:16px;line-height:1.6}
@@ -62,6 +64,12 @@ button:hover{filter:brightness(1.1)}button:disabled{opacity:.5;cursor:wait}
     <input name="key" type="password" placeholder="Pega la API key (128 caracteres)" required>
     <label>Nombre del cliente</label>
     <input name="customer" placeholder="Empresa S.A. de C.V." required>
+    <label>Volumen de recolección</label>
+    <select name="collection_cap">
+      <option value="10000" selected>Completo: hasta 10,000 registros por colección</option>
+      <option value="1000">Rápido: muestra de hasta 1,000 registros por colección</option>
+    </select>
+    <label class="checklabel"><input name="reuse_cache" type="checkbox" value="1">Reutilizar datos validados del mismo tenant (hasta 24 horas)</label>
     <button type="submit" id="btn">Generar assessment</button>
   </form>
   <div id="console"></div>
@@ -394,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(self.rfile.read(length).decode())
         g = lambda k: (form.get(k, [""])[0]).strip()
         fqdn, kid, key, customer = g("fqdn"), g("kid"), g("key"), g("customer")
+        collection_cap = g("collection_cap") or "10000"
+        reuse_cache = g("reuse_cache") == "1"
 
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -418,9 +428,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if not (fqdn and kid and key):
             emit("ERROR Faltan datos (URL, ID o Key)."); return
+        if collection_cap not in ("1000", "10000"):
+            emit("ERROR El volumen de recolección debe ser 1,000 o 10,000 registros."); return
         if not GENERATION_LOCK.acquire(blocking=False):
             emit("ERROR Ya hay un assessment en proceso. Intenta de nuevo cuando termine.")
             return
+        assessment_started = time.monotonic()
         try:
             emit("Conectando al tenant…")
             ok, err = test_conn(
@@ -438,14 +451,18 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as error:
                 emit(f"ERROR No se pudieron guardar las credenciales: {error}")
                 return
-            env = os.environ.copy(); env["CLIENTE"] = customer or "Cliente"
-
-            steps = [("corporate_report.py", False), ("generate_healthcheck_json.py", True), ("inject_prefilled.py", True)]
-            for script, use_cache in steps:
+            env = os.environ.copy()
+            env["CLIENTE"] = customer or "Cliente"
+            env["ASSESSMENT_CAP"] = collection_cap
+            steps = ["corporate_report.py", "generate_healthcheck_json.py", "inject_prefilled.py"]
+            for index, script in enumerate(steps):
                 e2 = dict(env)
-                if use_cache:
+                if reuse_cache or index > 0:
                     e2["USE_CACHE"] = "1"
+                else:
+                    e2.pop("USE_CACHE", None)
                 emit(f"$ {script}")
+                script_started = time.monotonic()
                 try:
                     p = Popen([sys.executable, script], cwd=ROOT, env=e2, stdout=PIPE, stderr=STDOUT, text=True, bufsize=1)
                 except OSError as error:
@@ -455,19 +472,28 @@ class Handler(BaseHTTPRequestHandler):
                     emit(line.rstrip())
                 p.wait()
                 if p.returncode != 0:
-                    emit(f"ERROR fallo en {script} (exit code {p.returncode})"); return
+                    emit(
+                        f"ERROR fallo en {script} (exit code {p.returncode}) "
+                        f"después de {time.monotonic() - script_started:.2f}s"
+                    ); return
+                emit(f"Completed {script} in {time.monotonic() - script_started:.2f}s.")
             try:
                 run_id = archive_reports(customer or "Cliente")
             except OSError as e:
                 emit("ERROR No se pudo guardar el assessment en el repositorio de reportes: " + str(e))
                 return
+            emit(f"Assessment completed in {time.monotonic() - assessment_started:.2f}s.")
             emit(f"@@DONE:{run_id}@@")
         finally:
             GENERATION_LOCK.release()
 
 if __name__ == "__main__":
     url = f"http://localhost:{PORT}"
-    print(f"\n=== App Assessment Cortex XDR ===\nAbre: {url}\n(Ctrl+C para detener)\n")
+    print(
+        f"\n=== App Assessment Cortex XDR ===\n"
+        f"Build: {os.environ.get('BUILD_REVISION', 'unknown')}\n"
+        f"Abre: {url}\n(Ctrl+C para detener)\n"
+    )
     if os.environ.get("OPEN_BROWSER", "1") != "0":
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

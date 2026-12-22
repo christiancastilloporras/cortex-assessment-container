@@ -88,16 +88,18 @@ def response_error_detail(payload):
     if isinstance(payload, dict):
         reply = payload.get("reply", payload)
         if isinstance(reply, dict):
-            details = [
-                str(reply[key])
-                for key in ("err_code", "err_msg", "err_extra")
-                if reply.get(key)
-            ]
+            details = []
+            for key in ("err_code", "err_msg", "err_extra"):
+                value = reply.get(key)
+                if value:
+                    text = " ".join(str(value).split())
+                    details.append(f"{key}={text[:300]}")
             if details:
                 return ": ".join(details)
+        return "response did not include documented Cortex error fields"
     if isinstance(payload, str):
-        return payload
-    return orjson.dumps(payload).decode("utf-8")[:500]
+        return f"non-JSON response ({len(payload)} characters)"
+    return f"unexpected response format ({type(payload).__name__})"
 
 
 def post_json(
@@ -144,6 +146,12 @@ def post_json(
                 f"({len(body_bytes)} response bytes).",
                 logger,
             )
+            if status != 200:
+                _log(
+                    f"Cortex API: POST {path} error detail: "
+                    f"{response_error_detail(payload)}.",
+                    logger,
+                )
             retryable = status == 429 or (
                 retry_server_errors and (status == 408 or 500 <= status < 600)
             )

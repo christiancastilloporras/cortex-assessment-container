@@ -5,15 +5,16 @@ resumen ejecutivo, scorecards por dominio, desgloses detallados (OS, estado,
 versiones, MITRE, fuentes de alerta, incidentes críticos abiertos) y roadmap
 de remediación priorizado.  Salida: out/corporate_report.html
 """
-import os, json, html
+import os, html
 from collections import Counter
 from datetime import datetime, timezone
 from cortex_assessment import (
     clear_alert_checkpoint,
-    collect,
+    load_or_collect_raw_data,
     pct,
     days_since,
     latest_versions,
+    requested_collection_cap,
     vtuple,
     OS_MAP,
 )
@@ -304,19 +305,28 @@ def render(a, meta):
                  f"La postura es {'mayormente preventiva' if pct(a['prevented'], a['nal']) >= 50 else 'principalmente de detección'} "
                  f"({pct(a['prevented'], a['nal'])}% de acciones en bloqueo). Prioridades: {esc(top_risk_txt)}.")
 
-    xqlpath = os.path.join(ROOT, "out", "xql_sources.json")
     xql_html = ""
-    try:
-        if os.path.exists(xqlpath):
-            xs = json.load(open(xqlpath))
-            act = [k for k, v in xs.items() if v]
-            ina = [k for k, v in xs.items() if not v]
-            xql_html = (f"<p style='font-size:12.5px;color:var(--text2);margin-top:10px'>"
-                        f"<b>Validado por XQL</b> (datasets con ingesta real): "
-                        f"<span style='color:#3fb950'>{esc(', '.join(act)) or 'solo endpoints'}</span>. "
-                        f"Sin datos: {esc(', '.join(ina)) or '—'}.</p>")
-    except Exception:
-        pass
+    sources = a.get("sources", {})
+    active_sources = [category for category, info in sources.items() if info["active"] is True]
+    empty_sources = [category for category, info in sources.items() if info["active"] is False]
+    unverified_sources = [
+        f"{category}: {info['error']}"
+        for category, info in sources.items()
+        if info["active"] is None
+    ]
+    if sources:
+        xql_html = (
+            "<p style='font-size:12.5px;color:var(--text2);margin-top:10px'>"
+            "<b>Validación XQL de fuentes:</b> "
+            f"<span style='color:#3fb950'>{esc(', '.join(active_sources)) or 'ninguna detectada'}</span>. "
+            f"Sin filas detectadas: {esc(', '.join(empty_sources)) or '—'}."
+        )
+        if unverified_sources:
+            xql_html += (
+                "<br><b>Sin validar (no se deben interpretar como fuentes ausentes):</b> "
+                + esc(" | ".join(unverified_sources))
+            )
+        xql_html += "</p>"
 
     aging_html = "".join(f"""<div class="b"><span class="bl">{esc(k)}</span>
       <span class="bt"><span class="bf" style="width:{pct(v, max(1, len(a['open_hi'])))}%;background:{'#f85149' if '90' in k or '31' in k else '#d29922' if '8' in k else '#3fb950'}">{v}</span></span></div>"""
@@ -570,6 +580,9 @@ details.det .dc{{padding:12px 15px}}
 <div class="section">{recs_html}</div>
 
 <div class="footer">Generado automáticamente desde la API de Cortex XDR · Procesamiento local · {esc(meta['date'])}<br>
+Alcance: hasta {meta['collection_cap']:,} registros por colección, ordenados por fecha de creación más reciente primero cuando la API lo permite.
+{('Datos reutilizados del ' + esc(meta['data_collected_at'])) if meta['reused_cache'] else 'Datos consultados durante esta ejecución.'}
+Build: {esc(meta['build_revision'])}<br>
 Validado con datos reales del tenant (endpoints, incidentes, alertas, estado por módulo). Para el checklist completo de 81 controles ver el Healthcheck interactivo.</div>
 </div>
 __DLSCRIPT__
@@ -577,15 +590,14 @@ __DLSCRIPT__
 
 
 def main():
-    raw = os.path.join(ROOT, "out", "raw_data.json")
-    if os.environ.get("USE_CACHE") and os.path.exists(raw):
-        print("(usando caché out/raw_data.json)")
-        data = json.load(open(raw))
-    else:
-        data = collect()
-        os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
-        json.dump(data, open(raw, "w"), default=str)
+    cap = requested_collection_cap()
+    data, _, reused_cache = load_or_collect_raw_data(
+        cap,
+        use_cache=os.environ.get("USE_CACHE") == "1",
+    )
     a = analyze(data)
+    import xql
+    a["sources"] = xql.load_or_discover_sources(reuse_cache=reused_cache)
 
     # Usuarios & Roles (solo si la key tiene permiso RBAC; si no, se omite la sección)
     a["users"] = None
@@ -615,11 +627,16 @@ def main():
     meta = dict(date=datetime.now().strftime("%d/%m/%Y %H:%M"),
                 customer=os.environ.get("CLIENTE", "Cliente de prueba"),
                 tenant=os.environ.get("CORTEX_FQDN", "").replace("https://", "") or "tenant",
-                engineer=os.environ.get("INGENIERO", "David Martínez"))
+                engineer=os.environ.get("INGENIERO", "David Martínez"),
+                collection_cap=cap,
+                data_collected_at=data.get("_collection", {}).get("collected_at", ""),
+                reused_cache=reused_cache,
+                build_revision=os.environ.get("BUILD_REVISION", "unknown"))
     os.makedirs(os.path.join(ROOT, "out"), exist_ok=True)
     with open(os.path.join(ROOT, "out", "corporate_report.html"), "w", encoding="utf-8") as f:
         f.write(render(a, meta))
-    clear_alert_checkpoint()
+    if not reused_cache:
+        clear_alert_checkpoint()
     print(f"✅ Reporte corporativo: madurez {a['overall']}% ({a['level']})")
     print("Archivo: out/corporate_report.html")
 
